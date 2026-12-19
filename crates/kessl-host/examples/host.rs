@@ -1,5 +1,6 @@
 //! Shares this computer on the LAN, without the kessl program around it (no server, no
-//! service): a test of the host alone.
+//! service): a test of the host alone. It accepts its share link (printed at start): anyone on
+//! the network holding it can control this computer while it runs.
 //!
 //! cargo run -p kessl-host --example host -- [--test-pattern] [--view-only] [port]
 
@@ -18,6 +19,7 @@ fn main() -> anyhow::Result<()> {
             bind: SocketAddr::from(([0, 0, 0, 0], port)),
             config_dir,
             rotate_token: false,
+            allow_link: true,
             public_addr: std::env::var("KESSL_PUBLIC_ADDR").ok(),
             host_name: "kessl-host-example".into(),
             test_pattern: args.iter().any(|a| a == "--test-pattern"),
@@ -26,6 +28,5 @@ fn main() -> anyhow::Result<()> {
             server: None,
             codes: Default::default(),
         },
-        false,
     ))
 }

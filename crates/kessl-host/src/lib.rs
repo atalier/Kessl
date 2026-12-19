@@ -25,6 +25,10 @@ pub struct HostConfig {
     pub config_dir: PathBuf,
     /// Revoke previously shared links.
     pub rotate_token: bool,
+    /// Accept guests holding the share link (its permanent access token): anyone with it can
+    /// see and control this computer. Off by default: guests come through the server, as
+    /// accounts.
+    pub allow_link: bool,
     /// Address to put in the share link (defaults to the primary LAN address).
     pub public_addr: Option<String>,
     pub host_name: String,
@@ -34,10 +38,11 @@ pub struct HostConfig {
     pub allow_input: bool,
     /// File transfer with the guest in control.
     pub files: FileAccess,
-    /// Also share through a kessl server, with the account the app is signed in to.
+    /// Also share through a kessl server, with the account the app is signed in to: the
+    /// account's other computers can connect.
     pub server: Option<ServerAccount>,
-    /// One-time codes for guests (through the server): the UI makes them, the host accepts
-    /// each once.
+    /// One-time codes for guests connecting straight to this host: the UI makes them, the host
+    /// accepts each once.
     pub codes: Arc<CodeBook>,
 }
 
@@ -77,51 +82,31 @@ impl std::fmt::Debug for FileAccess {
 pub struct ServerAccount {
     pub info: ServerInfo,
     pub token: String,
-    /// The server's web address (its join page opens links through it).
-    pub url: String,
 }
 
 /// What a running host reports (for a UI).
 #[derive(Debug, Clone)]
 pub enum HostEvent {
-    /// Guests can connect with this link. Sent again with the link through the server once
-    /// shared there (it works from anywhere, with no port to open), and with the direct link
-    /// if the server refuses this computer.
-    Ready(ShareLink),
+    /// Listening. With the share link guests can use, when the host accepts links.
+    Ready(Option<ShareLink>),
     GuestConnected(String),
     GuestLeft(String),
     /// Sharing through the server: state changes.
     Server(HostLink),
 }
 
-/// Runs the host until Ctrl+C, printing the share link (and a one-time code, if asked).
-pub async fn run(cfg: HostConfig, one_time_code: bool) -> Result<()> {
-    let web = cfg.server.as_ref().map(|s| format!("{}/join#", s.url.trim_end_matches('/')));
-    let codes = cfg.codes.clone();
-    let code_shown = std::sync::atomic::AtomicBool::new(false);
-    if one_time_code && cfg.server.is_none() {
-        anyhow::bail!("one-time codes go through a Kessl server: sign in first (kessl-cli login <server>)");
+/// Runs the host until Ctrl+C, printing who can connect (and the share link, if it accepts it).
+pub async fn run(cfg: HostConfig) -> Result<()> {
+    if cfg.server.is_none() && !cfg.allow_link {
+        tracing::warn!("nobody can connect: sign in to a Kessl server (kessl-cli login), or let people connect with a link (--share-link)");
     }
     let events = Arc::new(move |e: HostEvent| match e {
-        HostEvent::Ready(link) => match (&link.via, &web) {
-            (Some(_), Some(web)) => println!(
-                "\nShare this link with your guest (it works from anywhere):\n\n    {link}\n\n\
-                 or this web page, which opens it (or offers the app to download):\n\n    {web}{link}\n"
-            ),
-            _ => println!("\nShare this link with your guest:\n\n    {link}\n"),
-        },
+        HostEvent::Ready(Some(link)) => println!(
+            "\nAnyone with this link can see and control this computer (on this network, or through an open \
+             port):\n\n    {link}\n"
+        ),
         HostEvent::Server(HostLink::Online { email, .. }) => {
-            println!(
-                "Shared through the server: computers signed in as {email} can connect, and so can anyone \
-                 with the link above, from anywhere (no port to open).\n"
-            );
-            if one_time_code && !code_shown.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                let code = codes.create();
-                println!(
-                    "One-time code: {code}\n\nValid once, for {} minutes: kessl-cli connect --code {code}\n",
-                    kessl_net::rendezvous::CODE_LIFETIME.as_secs() / 60
-                );
-            }
+            println!("Shared through the server: your computers signed in as {email} can connect, from anywhere.\n");
         }
         _ => {}
     });
@@ -155,10 +140,12 @@ pub async fn serve(
         port,
         token: identity.token.clone(),
         fingerprint: identity.fingerprint.clone(),
-        via: None,
     };
     tracing::info!("host '{}' listening on UDP {}", cfg.host_name, endpoint.local_addr()?);
-    events(HostEvent::Ready(link.clone()));
+    if cfg.allow_link {
+        tracing::warn!("the share link is accepted: anyone holding it can see and control this computer");
+    }
+    events(HostEvent::Ready(cfg.allow_link.then_some(link)));
 
     let displays = kessl_media::display::enumerate()?;
     log_displays(&displays);
@@ -201,29 +188,19 @@ pub async fn serve(
             }
         })
     };
-    let token: Arc<str> = identity.token.clone().into();
+    // the link's token, when links are accepted
+    let token: Option<Arc<str>> = cfg.allow_link.then(|| identity.token.clone().into());
     let one_time = Arc::new(OneTimeTokens::default());
     let relays = Arc::new(RelayBinds::default());
     let registration = cfg.server.clone().map(|account| {
         let events = events.clone();
-        let server_link = kessl_net::rendezvous::server_link(&account.info, &link);
-        let direct_link = link.clone();
         let reg = kessl_net::rendezvous::HostRegistration {
             server: account.info,
             app_token: account.token,
             fingerprint: identity.fingerprint.clone(),
-            share: server_link.via.as_ref().map(|v| v.share.clone()),
-            codes: cfg.codes.clone(),
             tokens: one_time.clone(),
             relays: relays.clone(),
-            events: Arc::new(move |state| {
-                match &state {
-                    HostLink::Online { .. } => events(HostEvent::Ready(server_link.clone())),
-                    HostLink::Offline { retrying: false, .. } => events(HostEvent::Ready(direct_link.clone())),
-                    _ => {}
-                }
-                events(HostEvent::Server(state))
-            }),
+            events: Arc::new(move |state| events(HostEvent::Server(state))),
         };
         tokio::spawn(kessl_net::rendezvous::host_loop(endpoint.clone(), raw, reg))
     });
@@ -242,9 +219,9 @@ pub async fn serve(
                 let events = events.clone();
                 tokio::spawn(async move {
                     let authorize = |t: &str| {
-                        kessl_net::endpoint::ring_constant_time_eq(t.as_bytes(), token.as_bytes())
-                            || one_time.take(t)
+                        one_time.take(t)
                             || codes.take(t, &fingerprint)
+                            || token.as_ref().is_some_and(|token| kessl_net::endpoint::ring_constant_time_eq(t.as_bytes(), token.as_bytes()))
                     };
                     match kessl_net::endpoint::accept_guest(incoming, authorize).await {
                         Ok((conn, remote, quic)) => {

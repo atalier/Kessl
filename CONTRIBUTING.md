@@ -78,7 +78,7 @@ is no Linux app yet: run the host on its own with
 cargo run -p kessl-host --example host -- [--test-pattern] [port]
 ```
 
-and connect from a Windows guest with the link it prints.
+and connect from a Windows guest with the link it prints (the example accepts its share link).
 
 ## Project layout
 
@@ -116,8 +116,8 @@ DATABASE_URL=postgres://postgres:dev@localhost:15432/postgres cargo test -p kess
 
 - **Keep your own settings out of it.** Point `KESSL_CONFIG_DIR` and `LOCALAPPDATA` to scratch
   folders, and set `KESSL_SENTRY_DSN=` (empty) so no reports are sent.
-- **Host and guest on one computer.** `kessl-cli host --test-pattern --bind 127.0.0.1:19500`
-  and `kessl-cli connect <link> --no-input --no-audio`: the test pattern needs no real desktop,
+- **Host and guest on one computer.** `kessl-cli host --share-link --no-server --test-pattern
+  --bind 127.0.0.1:19500` and `kessl-cli connect <link> --no-input --no-audio`: the test pattern needs no real desktop,
   and `--no-input` stops both sides fighting over your mouse.
 - **Input without risk.** `KESSL_INPUT_DRY_RUN=1` on the host logs the input it receives instead
   of injecting it.

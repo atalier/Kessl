@@ -66,7 +66,6 @@ pub fn router(state: AppState) -> Router {
         .route("/download/{key}/{name}", get(download))
         .route("/join", get(join))
         .route("/static/style.css", get(stylesheet))
-        .route("/static/join.js", get(join_script))
         .route("/healthz", get(|| async { "ok" }))
         .merge(api::routes())
         .layer(middleware::map_response(security_headers))
@@ -75,7 +74,7 @@ pub fn router(state: AppState) -> Router {
 
 async fn security_headers(mut res: Response) -> Response {
     let h = res.headers_mut();
-    // a page with a script of its own (the join page) says so itself
+    // a page may say its own policy
     if !h.contains_key(header::CONTENT_SECURITY_POLICY) {
         h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP));
     }
@@ -92,19 +91,11 @@ const CSP: &str = "default-src 'none'; style-src 'self'; img-src 'self' data:; f
                    frame-ancestors 'none'; base-uri 'none'";
 
 pub const STYLE: &str = include_str!("../assets/style.css");
-const JOIN_SCRIPT: &str = include_str!("../assets/join.js");
-
-/// The page a share link through this server opens in a browser (`/join#kessl://…`): opens
-/// the app, or offers it for download. The link stays in the fragment: never sent here.
+/// Where web links to share links through this server (`/join#kessl://…`, older versions) lead:
+/// they are no longer accepted, this says why and what to do. The link (in the fragment) is
+/// never sent here, and no script reads it.
 async fn join(State(st): State<AppState>) -> Response {
-    let csp = format!("{CSP}; script-src 'self'");
-    let page = pages::join(&st.downloads);
-    ([(header::CONTENT_SECURITY_POLICY, csp)], page).into_response()
-}
-
-async fn join_script() -> Response {
-    let cache = "public, max-age=3600";
-    ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8"), (header::CACHE_CONTROL, cache)], JOIN_SCRIPT).into_response()
+    pages::join(&st.downloads).into_response()
 }
 
 /// The stylesheet's URL, versioned by its content: browsers keep it for good, and fetch the

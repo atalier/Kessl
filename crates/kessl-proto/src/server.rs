@@ -106,10 +106,10 @@ pub struct Computer {
 pub struct SessionReport {
     /// The app's version.
     pub app: String,
-    /// The rendezvous session, through the server (none for a share link).
+    /// The rendezvous session, through the server (none for a direct link).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<u64>,
-    /// The host, a computer of the account (none for a share link).
+    /// The host, a computer of the account (none for a direct link).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_computer_id: Option<i64>,
     pub host_name: String,
@@ -194,8 +194,9 @@ pub struct ServerInfo {
     pub fingerprint: String,
     /// Relaying is available (when no direct path between two computers works).
     pub relay: bool,
-    /// The rendezvous routes guests with one-time codes (`AppMsg::Codes`). Missing: older
-    /// servers, which do not.
+    /// Always false: only accounts connect through a server. Older versions routed guests
+    /// with one-time codes when true (and their hosts sent their codes); kept so that they
+    /// read false.
     #[serde(default)]
     pub codes: bool,
 }

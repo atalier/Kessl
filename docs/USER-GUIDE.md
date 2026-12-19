@@ -26,64 +26,65 @@ Everything Kessl does, for people who use it. To get started, see the
 
 ## The launcher
 
-Starting Kessl opens the **launcher** window:
+Starting Kessl opens the **launcher** window, in three tabs:
 
-- **Connect**: paste a `kessl://` link or type a one-time code.
-- **Your computers**: sign in to a server, then connect to any of your computers.
-- **Recent**: the hosts you connected to before (their links are stored encrypted for your
-  Windows user).
-- **Options**: the most bitrate, the frame rate, the codec, whether to lower the bitrate on a
-  slow network, control or watch only, every display at once, fullscreen.
-- **Share this computer**: start sharing, copy the link, get a one-time code.
-- **App** and **Reports**: tray behaviour, and whether reports are sent.
+- **Remote access**: sign in to a server, connect to any of your computers, **Enable hosting**
+  so that they can connect to this one, and **Host when Kessl starts**.
+- **Local network**: paste a `kessl://` link, the computers you connected to with one (their
+  links are stored encrypted for your Windows user), and **Enable local hosting**.
+- **Settings**: the client stream (the most bitrate, the frame rate, the codec, whether to lower the
+  bitrate on a slow network, control or watch only, every display at once, fullscreen),
+  startup, the notification area, and whether reports are sent.
 
-Closing the launcher keeps Kessl running in the **notification area** (sharing goes on, and
-open sessions stay open). Click its icon to show the window again, or right-click it to share,
-copy the share link, or **Quit Kessl**. Untick **Keep Kessl running in the notification area
+Closing the launcher keeps Kessl running in the **notification area** (this computer stays
+reachable, and open sessions stay open). Click its icon to show the window again, or
+right-click it to turn **Hosting** on or off, copy this computer's link (when local hosting is
+on), or **Quit Kessl**. Untick **Keep Kessl running in the notification area
 when I close this window** to quit when the window closes.
 
 ## Ways to connect
 
-### Share link
-
-**Start sharing** gives a link such as `kessl://192.168.1.20:9420/?k=…&fp=…`. It holds an access
-token and the host's certificate fingerprint: **treat it like a password**. Clicking it (in a
-chat, an email, a web page) opens Kessl and connects.
-
-- Signed in to a server, the link goes through the server: it works from anywhere, with no
-  port to open on either side, and the guest needs no account.
-- Not signed in, the link points straight at the host. It works on the local network; across
-  the internet, the host's router must forward **UDP 9420** to it.
-- **Copy web link** gives an `https://` address instead: a page that opens the app, or offers to
-  download it. The link itself stays in the part of the address browsers never send to the
-  server.
-- To revoke every link shared so far, run `kessl-cli host --new-token`.
-
-### One-time code
-
-**One-time code** shows a code such as `7KQ2-M9XD-4T`, easy to read out over the phone. It is
-valid for 10 minutes and for a single connection. The guest types it in the **Connect** field.
-The code is checked by the host itself: the server routes it but cannot use it to reach the
-host. Codes need the host to be online through a server. (Not in the Android TV app yet.)
+Through a server, **only your own computers connect**: those signed in to the same account.
+Nothing a stranger could copy, such as a link, opens your computer through a server. A share
+link on your own network is something you turn on.
 
 ### Your computers
 
 **Sign in** shows a code and opens your browser on the server: sign in there (password or
 single sign-on), check that the code matches, and approve. The app never sees your password.
 Each computer signed in to the same account then lists the others under **Your computers**.
+Those where hosting is enabled show as online: the others
+connect to them from anywhere, with no port to open on either side.
 
 You can sign a computer out from the server's web page at any time (a lost laptop, say), and
 an administrator can too.
 
+### Share link
+
+Off by default. In the **Local network** tab, click **Enable local hosting** and confirm (or run
+`kessl-cli host --share-link`). The full link shows under **Copy the link**, such as
+`kessl://192.168.1.20:9420/?k=…&fp=…`. It holds an access token and the host's certificate
+fingerprint: **anyone holding it can see and control the computer**, so treat it like a
+password. Clicking it (in a chat, an email) opens Kessl and connects.
+
+- The link points straight at the host, never through a server. It works on the local network;
+  across the internet, the host's router must forward **UDP 9420** to it.
+- **Disable local hosting** stops the link, and ends the sessions it let in. Enabling it again
+  makes a new link: links given before stay refused. Local hosting is off each time Kessl
+  starts.
+- From the command line, `kessl-cli host --new-token` revokes the links given so far.
+- Links through a server (`…&r=…&s=…`), and the web links to them, from versions before this
+  one, are refused.
+
 ## Unattended access
 
-To reach a computer while nobody is in front of it, the launcher has two options under
-**Share this computer**:
+To reach a computer while nobody is in front of it, use one of these. Both let your computers
+in, never a link.
 
 | Option | Starts | Reaches the sign-in screen, UAC prompts and admin windows |
 |---|---|---|
-| **Share this computer when I sign in to Windows** | when you sign in | No: Kessl runs as you |
-| **Share from Windows startup, sign-in screen included (service)** | when Windows starts | Yes, and Ctrl+Alt+Del |
+| **Start Kessl when I sign in to Windows** (Settings) with **Host when Kessl starts** (Remote access) | when you sign in | No: Kessl runs as you |
+| **Host from Windows startup (Kessl service)** (Settings) | when Windows starts | Yes, and Ctrl+Alt+Del |
 
 ### The Kessl service
 
@@ -92,14 +93,13 @@ installs the **Kessl service**. It shares the computer from Windows startup, bef
 signs in, so guests can also use the sign-in screen, UAC prompts, elevated windows and
 Ctrl+Alt+Del.
 
-- It uses the host identity and the server account of the user who installs it: links shared
-  before keep working, and the computer stays the same one in the account.
+- It uses the host identity and the server account of the user who installs it: the computer
+  stays the same one in the account. It takes no link, unless installed with `kessl-cli service
+  install --share-link` (at the sign-in screen too).
 - When another user signs in, or someone signs out, the service follows the screen; guests
   then reconnect. Signing in at the sign-in screen keeps the connection.
 - Files are exchanged as the user signed in at the screen, never as the system account. At the
   sign-in screen, nobody is signed in yet, so files wait until someone does.
-- One-time codes come from the launcher (or `kessl-cli service code`), for the user at the
-  computer's screen.
 - `kessl-cli service status` shows whether it runs and who is connected;
   `kessl-cli service uninstall` removes it.
 
@@ -174,7 +174,7 @@ A red **REC** mark shows while it records. Sound is not recorded.
 ## Quality and network
 
 The host fits the video to the network of each guest: on congestion it lowers the bitrate,
-then raises it again, up to the most set in **Options** (20 Mbit/s by default). When the
+then raises it again, up to the most set under **Settings** (20 Mbit/s by default). When the
 network cannot keep up, it skips frames rather than letting latency build up. The menu shows
 "X of Y Mbit/s". Untick **Lower the bitrate when the network is slow** to always send the most.
 
@@ -223,8 +223,9 @@ computer (`%LOCALAPPDATA%\kessl\crashes`, the last 5): you can send it by hand.
 - **Logs.** The launcher writes to `%LOCALAPPDATA%\kessl\kessl.log`; a command started without a
   terminal writes to `%LOCALAPPDATA%\kessl\kessl-<command>.log`. The service writes to
   `%ProgramFiles%\Kessl\service\` (administrators only).
-- **Cannot connect with a link across the internet.** Sign in to a server on the host (then
-  nothing needs forwarding), or forward UDP 9420 to it.
+- **Cannot connect with a link.** The host must accept its share link (**Accept the share
+  link**). Across the internet, sign in to the same server on both computers instead (then
+  nothing needs forwarding), or forward UDP 9420 to the host.
 - **Windows Firewall.** Windows asks to allow Kessl the first time it shares; the installer and
   the service add the rule themselves.
 - **Gamepads do nothing on the host.** Install ViGEmBus on the host.

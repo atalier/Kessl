@@ -1,5 +1,4 @@
-//! HTML pages (server-rendered, no script: the Content-Security-Policy forbids it, except the
-//! join page's own).
+//! HTML pages (server-rendered, no script: the Content-Security-Policy forbids it).
 
 use crate::auth::Session;
 use crate::db::{Attempt, AttemptStats, Computer, DeviceLogin, SessionReportRow, SessionStats, User};
@@ -75,32 +74,24 @@ fn sign_in_methods(u: &User) -> &'static str {
     }
 }
 
-/// Opens a share link in the app (`/join#kessl://…`, see `static/join.js`), or offers the app.
+/// Where an old web link to a share link through this server leads: links through a server
+/// are no longer accepted; how to connect instead, and the app.
 pub fn join(downloads: &[Download]) -> Markup {
     page(
-        "Join",
+        "Link no longer accepted",
         None,
         html! {
             div.auth {
-                h1 { "Join a Kessl session" }
-                p { "Someone shared their computer with you." }
-                a.button.primary #open href="#" { "Open in Kessl" }
-                p.notice.error #missing hidden { "This link is incomplete: ask for the whole link again." }
-                div #after hidden {
-                    p.muted { "If your browser asks, allow it to open Kessl. Nothing happened? Get the app, start it once, then click Open in Kessl again." }
-                }
+                h1 { "This link no longer works" }
+                p { "To keep computers safe, Kessl no longer lets anyone holding a link connect through this server. Only accounts do." }
+                p.muted { "If this is your computer: sign Kessl in to this server with your account, on both computers. Otherwise, ask the computer's owner how they want to let you in." }
                 @for d in downloads {
                     div.download {
                         a.button href=(d.url()) { "Download " (d.name) }
                         span.muted { (megabytes(d.content.len() as i64)) }
                     }
                 }
-                @if !downloads.is_empty() {
-                    p.muted.small { "Windows may say it protected your PC, as the app is not signed: choose More info, then Run anyway." }
-                }
-                p.muted.small { "No account and no setup needed. The session is encrypted end to end: this server cannot see it." }
             }
-            script src="/static/join.js" {}
         },
     )
 }

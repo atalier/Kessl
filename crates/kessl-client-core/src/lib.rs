@@ -35,13 +35,11 @@ impl DisplaySelection {
 /// Where to connect.
 #[derive(Clone)]
 pub enum Target {
-    /// A share link: straight to the host.
+    /// A share link: straight to the host (if it accepts links).
     Link(ShareLink),
     /// A computer of the account this app is signed in to, through its kessl server (NAT
     /// traversal, relay).
     Computer { server: kessl_proto::server::ServerInfo, token: String, computer_id: i64 },
-    /// A one-time code a host gave, through a kessl server (no account needed).
-    Code { server: kessl_proto::server::ServerInfo, code: String },
 }
 
 impl std::fmt::Debug for Target {
@@ -50,7 +48,6 @@ impl std::fmt::Debug for Target {
         match self {
             Self::Link(l) => write!(f, "Link({}:{})", l.host, l.port),
             Self::Computer { server, computer_id, .. } => write!(f, "Computer({computer_id} via {})", server.rendezvous_host),
-            Self::Code { server, .. } => write!(f, "Code(via {})", server.rendezvous_host),
         }
     }
 }

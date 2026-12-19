@@ -54,8 +54,10 @@ GUEST   kyproto video endpoint ◄───────────────�
   round trip, send buffer) and adjusts the bitrate (multiplicative decrease, additive
   increase). When the send buffer holds more than 100 ms of video it skips frames, resuming on a
   keyframe, rather than letting latency build up.
-- **Security**: the host has a self-signed certificate; links carry its SHA-256 fingerprint,
-  which the guest pins, and an access token, which the host checks.
+- **Security**: the host has a self-signed certificate, which guests pin by its SHA-256
+  fingerprint, and checks a token from each guest: a one-time token from the server for a
+  computer of the account, or the share link's access token when the host's user accepts links
+  (off by default).
 
 ## Connecting across the internet
 
@@ -78,13 +80,12 @@ Kyber assumes a reachable address, so Kessl adds its own rendezvous and relay:
 Accounts sign in through the browser (a device code, so single sign-on works too). Only
 signed-in apps use the rendezvous and the relay, and a user reaches only their own computers.
 
-**Guests without an account.** A link through the server
-(`kessl://server:9421/?k=<token>&fp=<host fp>&r=<server fp>&s=<share id>`) names a share id,
-the first 16 bytes of SHA-256("kessl share id\0" + token): the server routes the guest without
-knowing the token, which the host checks as for a direct link. **One-time codes** (10 Crockford
-base32 characters, valid 10 minutes, once) route by an id derived from the code and
-authenticate with SHA-256("kessl code token\0" + code + "\0" + host fingerprint): a server
-that presented another certificate would not get a valid token.
+**No guests without an account.** Earlier versions routed guests holding a share link or a
+one-time code through the server. Anyone holding a copied link could then control the
+computer from anywhere, so the server now refuses guests without an account (an old app gets a
+message saying why), ignores the share ids old hosts register, and tells apps it routes no
+codes. Share links are direct only (`kessl://host:9420/?k=<token>&fp=<host fp>`), and accepted
+only when the host's user turns them on.
 
 ## Unattended access
 
@@ -100,8 +101,8 @@ that presented another certificate would not get a valid token.
 - Hardware video pipeline, H.264 and HEVC, up to 240 fps; several displays.
 - Keyboard, mouse (absolute and relative), pointer shape, clipboard, gamepads with vibration,
   sound.
-- Share links, one-time codes, accounts with single sign-on, rendezvous, hole punching and
-  relay.
+- Accounts with single sign-on, rendezvous, hole punching and relay; share links on the local
+  network (off by default).
 - Adaptive bitrate and frame skipping.
 - File transfer both ways, session recording (MP4, no re-encoding), several guests with shared
   control.
@@ -116,7 +117,13 @@ Not in a fixed order; contributions are welcome on any of these.
 **Platforms**
 - Linux app: host and guest, with `.deb`, `.rpm` and AppImage packages.
 - Android phone and tablet app (touch input).
-- One-time codes in the Android app.
+
+**Access control**
+- Letting other accounts of the same server in: an allow list per computer, and a confirmation
+  by the person at the host's screen for each session.
+- Organisations: members with the right role share some computers as owners.
+- Local network discovery, with one-time codes, for guests without an account (the Android TV
+  app included).
 
 **Quality and latency**
 - AV1 on recent GPUs.

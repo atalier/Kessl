@@ -16,14 +16,14 @@ shows the version and the commit it was built from.
 | Command | What it does |
 |---|---|
 | *(none)* | Opens the launcher window |
-| `host` | Shares this computer and prints its share link |
-| `connect <link>` | Connects to a host |
+| `host` | Shares this computer with your account's computers (and, with `--share-link`, prints its share link) |
+| `connect <link>` | Connects to a host that accepts its share link |
 | `login [server]` | Signs this computer in to a server (default `relay.kessl.app`): shows a code and opens the browser to approve it |
 | `logout` | Signs this computer out of its server |
 | `computers` | Lists the computers of your account |
 | `reports [on\|off]` | Shows, or turns on or off, crash and connection reports |
 | `update [--check]` | Installs a newer Kessl (Windows asks for administrator rights); `--check` only tells |
-| `service install\|uninstall\|status\|code` | Manages the [Kessl service](USER-GUIDE.md#the-kessl-service) (install and uninstall need an administrator terminal) |
+| `service install\|uninstall\|status` | Manages the [Kessl service](USER-GUIDE.md#the-kessl-service) (install and uninstall need an administrator terminal) |
 
 ## `kessl-cli host`
 
@@ -31,12 +31,15 @@ shows the version and the commit it was built from.
 |---|---|
 | `--public-addr <name/ip>` | Address written into the link (default: the primary LAN address) |
 | `--bind <addr:port>` | UDP address to listen on (default `[::]:9420`) |
+| `--share-link` | Let people connect with this computer's link, and print it. Anyone who has the link can see and control this computer. Off by default |
 | `--new-token` | New access token: revokes every link shared before |
 | `--config-dir <dir>` | Folder of the host certificate and token |
 | `--view-only` | Ignore keyboard, mouse and clipboard from guests |
-| `--no-server` | Share by link only, not through the server this computer is signed in to |
-| `--code` | Also print a one-time code once online through the server |
+| `--no-server` | Not through the server this computer is signed in to (needs `--share-link`) |
 | `--test-pattern` | Stream a moving test pattern instead of the desktop |
+
+Not signed in to a server, or with `--no-server`, `host` needs `--share-link`: nobody could
+connect otherwise. `service install` takes `--view-only`, `--no-server` and `--share-link` too.
 
 ## `kessl-cli connect`
 
@@ -44,9 +47,8 @@ Connect with one of:
 
 | Argument | Meaning |
 |---|---|
-| `<link>` | A share link (`kessl://…`) |
+| `<link>` | A share link (`kessl://…`), of a host that accepts it |
 | `--computer <name or id>` | A computer of your account, through the server |
-| `--code <code> [--server <url>]` | A one-time code. Without `--server`: the server this computer is signed in to, else `relay.kessl.app` |
 
 Options:
 
@@ -68,10 +70,10 @@ Options:
 
 ```
 # Share on the local network only, view-only, and print the link
-kessl-cli host --no-server --view-only
+kessl-cli host --no-server --share-link --view-only
 
 # Share a computer behind a router that forwards UDP 9420
-kessl-cli host --no-server --public-addr my-home.example.org
+kessl-cli host --no-server --share-link --public-addr my-home.example.org
 
 # Connect at 120 fps, 50 Mbit/s, HEVC, every display
 kessl-cli connect --computer GAMING-PC --fps 120 --bitrate 50 --codec hevc --all-displays

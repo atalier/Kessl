@@ -1,8 +1,9 @@
 //! Windows integration, for the Windows user (no administrator rights):
 //! * the `kessl://` link scheme, so a link clicked in a browser, a chat or an email opens
 //!   kessl, which connects to it;
-//! * sharing when the user signs in (`kessl.exe background` from the Run key: the launcher,
-//!   in the notification area, sharing, so the computer can be reached unattended).
+//! * starting when the user signs in (`kessl.exe background` from the Run key: the launcher,
+//!   in the notification area, hosting if "Host when Kessl starts" is on, so the computer can
+//!   be reached unattended).
 
 use anyhow::{Result, bail};
 use windows::Win32::System::Registry::{

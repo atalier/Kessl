@@ -97,7 +97,8 @@ async fn info(State(st): State<AppState>) -> Json<ServerInfo> {
         rendezvous_port: st.cfg.rendezvous_port,
         fingerprint: st.rdv.fingerprint.clone(),
         relay: st.rdv.relay_enabled(),
-        codes: true,
+        // older apps read it: one-time codes do not go through servers any more
+        codes: false,
     })
 }
 
