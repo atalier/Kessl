@@ -98,7 +98,7 @@ pub enum HostEvent {
 /// Runs the host until Ctrl+C, printing who can connect (and the share link, if it accepts it).
 pub async fn run(cfg: HostConfig) -> Result<()> {
     if cfg.server.is_none() && !cfg.allow_link {
-        tracing::warn!("nobody can connect: sign in to a Kessl server (kessl-cli login), or accept the share link");
+        tracing::warn!("nobody can connect: sign in to a Kessl server (kessl-cli login), or let people connect with a link (--share-link)");
     }
     let events = Arc::new(move |e: HostEvent| match e {
         HostEvent::Ready(Some(link)) => println!(

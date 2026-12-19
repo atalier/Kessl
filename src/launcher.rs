@@ -1,6 +1,7 @@
-//! The launcher window (`kessl` without arguments): connect with a pasted link, to a computer
-//! of the account (through the kessl server) or to a recent host, client options, and sharing
-//! this computer. Sessions run in this process: a client session on its own thread (its windows
+//! The launcher window (`kessl` without arguments), in three tabs: **Remote access** (the
+//! account's computers, through the kessl server, and letting them reach this one), **Local
+//! network** (links: connect with one, recent hosts, and letting people on this network connect
+//! with this computer's link) and **Settings**. Sessions run in this process: a client session on its own thread (its windows
 //! have their own message loop), the host on a tokio runtime. Server calls block: they run on
 //! threads of their own.
 
@@ -44,9 +45,33 @@ struct SessionState {
     ended: Option<Result<(), String>>,
 }
 
+/// The launcher's tabs.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Tab {
+    #[default]
+    Remote,
+    Local,
+    Settings,
+}
+
+/// What this computer lets in: the account's computers through the server (`remote`), and
+/// anyone on this network holding its link (`link`). The host runs while either is on.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+struct Sharing {
+    remote: bool,
+    link: bool,
+}
+
+impl Sharing {
+    fn any(self) -> bool {
+        self.remote || self.link
+    }
+}
+
 #[derive(Default)]
 struct HostState {
-    running: bool,
+    /// The host runs with these (set by its thread once the previous host is gone).
+    running: Sharing,
     /// Listening (the share link, if it is accepted, is known then).
     ready: bool,
     link: Option<ShareLink>,
@@ -162,6 +187,13 @@ struct Launcher {
     pending: Option<ShareLink>,
     host: Arc<Mutex<HostState>>,
     stop_host: Option<tokio::sync::oneshot::Sender<()>>,
+    /// The host's thread: the next host waits for it (the port must be free).
+    host_thread: Option<std::thread::JoinHandle<()>>,
+    /// What the user asked for; the host follows ([`Launcher::apply_sharing`]).
+    sharing: Sharing,
+    /// What the host was last started with.
+    started: Sharing,
+    tab: Tab,
     copied: Option<Instant>,
     account: AccountUi,
     /// A link the app was opened with (clicked in a browser or a chat): connects at once.
@@ -211,6 +243,10 @@ pub fn run(open: Option<String>, background: bool) -> Result<()> {
         pending: None,
         host: Arc::default(),
         stop_host: None,
+        host_thread: None,
+        sharing: Sharing::default(),
+        started: Sharing::default(),
+        tab: Tab::default(),
         copied: None,
         account: AccountUi::default(),
         service: Arc::default(),
@@ -222,6 +258,9 @@ pub fn run(open: Option<String>, background: bool) -> Result<()> {
     }
     if let Some(stop) = app.stop_host.take() {
         let _ = stop.send(());
+    }
+    if let Some(thread) = app.host_thread.take() {
+        let _ = thread.join();
     }
     Ok(())
 }
@@ -451,17 +490,41 @@ impl Launcher {
         }
     }
 
-    fn start_hosting(&mut self, ctx: &egui::Context) {
+    /// Starts, restarts or stops the host so that it follows [`Self::sharing`]. A change restarts
+    /// it: guests connected are let go (turning the link off ends the sessions it let in).
+    fn apply_sharing(&mut self, ctx: &egui::Context) {
+        let mut wanted = self.sharing;
+        // through the server needs an account; the service shares instead of this launcher
+        wanted.remote &= self.store.account.is_some();
+        if self.service_installed() {
+            wanted = Sharing::default();
+        }
+        if wanted == self.started {
+            return;
+        }
+        if let Some(stop) = self.stop_host.take() {
+            let _ = stop.send(());
+        }
+        let previous = self.host_thread.take();
+        let new_link = wanted.link && !self.started.link;
+        self.started = wanted;
+        if !wanted.any() {
+            // the stopping host resets the state when it ends
+            if let Some(thread) = previous {
+                self.host_thread = Some(thread);
+            }
+            return;
+        }
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         self.stop_host = Some(stop);
-        *self.host.lock().unwrap() = HostState { running: true, ..Default::default() };
         let state = self.host.clone();
         let ctx = ctx.clone();
         let mut cfg = kessl_host::HostConfig {
             bind: std::net::SocketAddr::from(([0u16; 8], kessl_proto::DEFAULT_PORT)),
             config_dir: kessl_net::identity::default_config_dir(),
-            rotate_token: false,
-            allow_link: self.store.share_link,
+            // each time the link is turned on, a new one: links given before stay refused
+            rotate_token: new_link,
+            allow_link: wanted.link,
             public_addr: None,
             host_name: crate::hostname(),
             test_pattern: false,
@@ -470,8 +533,13 @@ impl Launcher {
             server: None,
             codes: Default::default(),
         };
-        let acc = self.store.account.clone();
+        let acc = self.store.account.clone().filter(|_| wanted.remote);
         let spawned = std::thread::Builder::new().name("kessl-host".into()).spawn(move || {
+            if let Some(previous) = previous {
+                let _ = previous.join();
+            }
+            *state.lock().unwrap() = HostState { running: wanted, ..Default::default() };
+            ctx.request_repaint();
             if let Some(acc) = acc {
                 match account::server_account(&acc) {
                     Ok((info, token)) => cfg.server = Some(kessl_host::ServerAccount { info, token }),
@@ -524,8 +592,24 @@ impl Launcher {
             *s = HostState { error: res.err().map(|e| format!("{e:#}")), ..Default::default() };
             ctx.request_repaint();
         });
-        if let Err(e) = spawned {
-            *self.host.lock().unwrap() = HostState { error: Some(e.to_string()), ..Default::default() };
+        match spawned {
+            Ok(thread) => self.host_thread = Some(thread),
+            Err(e) => *self.host.lock().unwrap() = HostState { error: Some(e.to_string()), ..Default::default() },
+        }
+    }
+
+    /// The host stopped on an error: what the user asked for is off again (they turn it back on).
+    fn host_failed(&mut self) {
+        let failed = {
+            let h = self.host.lock().unwrap();
+            h.error.is_some() && !h.running.any() && self.started.any() && self.stop_host.is_some()
+                && self.host_thread.as_ref().is_some_and(|t| t.is_finished())
+        };
+        if failed {
+            self.sharing = Sharing::default();
+            self.started = Sharing::default();
+            self.stop_host = None;
+            self.host_thread = None;
         }
     }
 
@@ -543,9 +627,12 @@ impl Launcher {
                 frame.show();
             }
         }
-        if std::mem::take(&mut self.start_sharing) && !self.host.lock().unwrap().running && !self.service_installed() {
-            self.start_hosting(ctx);
+        if std::mem::take(&mut self.start_sharing) {
+            // at sign-in: the account's computers can connect (never the link: it is for now only)
+            self.sharing.remote = true;
         }
+        self.host_failed();
+        self.apply_sharing(ctx);
         if frame.close_requested() {
             if self.store.quit_on_close {
                 frame.close();
@@ -562,13 +649,8 @@ impl Launcher {
             match command {
                 TRAY_OPEN => frame.show(),
                 TRAY_SHARE => {
-                    if self.host.lock().unwrap().running {
-                        if let Some(stop) = self.stop_host.take() {
-                            let _ = stop.send(());
-                        }
-                    } else {
-                        self.start_hosting(ctx);
-                    }
+                    self.sharing.remote = !self.sharing.remote;
+                    self.apply_sharing(ctx);
                 }
                 TRAY_COPY => {
                     if let Some(link) = self.host.lock().unwrap().link.clone() {
@@ -582,7 +664,7 @@ impl Launcher {
         }
         let (running, guests, has_link) = {
             let h = self.host.lock().unwrap();
-            (h.running, h.guests.len(), h.link.is_some())
+            (h.running.any(), h.guests.len(), h.link.is_some())
         };
         let tooltip = match (running, guests) {
             (false, _) => "Kessl".to_string(),
@@ -592,17 +674,23 @@ impl Launcher {
         };
         let mut items = vec![TrayItem::entry(TRAY_OPEN, "Open Kessl"), TrayItem::Separator];
         if !self.service_installed() {
-            items.push(TrayItem::entry(TRAY_SHARE, "Share this computer").checked(running));
-            items.push(TrayItem::entry(TRAY_COPY, "Copy share link").enabled(has_link));
+            let remote = self.host.lock().unwrap().running.remote;
+            items.push(
+                TrayItem::entry(TRAY_SHARE, "Let my computers connect").checked(remote).enabled(self.store.account.is_some()),
+            );
+            if has_link {
+                items.push(TrayItem::entry(TRAY_COPY, "Copy the link to this computer"));
+            }
             items.push(TrayItem::Separator);
         }
         items.push(TrayItem::entry(TRAY_QUIT, "Quit Kessl"));
         frame.set_tray(&tooltip, items);
 
-        // an update closes this launcher: started again as it is now
-        if self.restart_as != Some(running) {
-            crate::update::register_restart(running);
-            self.restart_as = Some(running);
+        // an update closes this launcher: started again as it is now (the link stays off)
+        let remote = self.sharing.remote;
+        if self.restart_as != Some(remote) {
+            crate::update::register_restart(remote);
+            self.restart_as = Some(remote);
         }
         self.check_update(ctx);
     }
@@ -695,9 +783,11 @@ impl Launcher {
         self.window(&ctx, frame);
         self.poll_account(&ctx);
         if let Some(link) = self.open.take() {
+            self.tab = Tab::Local;
             self.link = link.clone();
             self.connect(&ctx, &link);
         }
+        self.poll_service(&ctx);
         // the version, always in view (outside the scrolled content); selectable, for bug reports
         egui::Panel::bottom("version")
             .resizable(false)
@@ -708,32 +798,128 @@ impl Launcher {
                     ui.label(RichText::new(format!("Kessl {}", crate::VERSION)).size(11.0).color(style::MUTED));
                 });
             });
-        egui::Frame::NONE.inner_margin(egui::Margin::symmetric(28, 22)).show(root, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                ui.label(RichText::new("Kessl").size(26.0).strong().color(Color32::WHITE));
-                ui.label(RichText::new("Low-latency remote desktop").color(style::MUTED));
-                self.update_ui(ui, &ctx);
-                self.connect_ui(ui, &ctx);
-                self.computers_ui(ui, &ctx);
-                self.recent_ui(ui, &ctx);
-                self.options_ui(ui);
-                self.share_ui(ui, &ctx);
-                self.app_ui(ui);
-                self.reports_ui(ui);
+        egui::Frame::NONE.inner_margin(egui::Margin { left: 28, right: 28, top: 22, bottom: 0 }).show(root, |ui| {
+            ui.label(RichText::new("Kessl").size(26.0).strong().color(Color32::WHITE));
+            ui.label(RichText::new("Low-latency remote desktop").color(style::MUTED));
+            self.update_ui(ui, &ctx);
+            self.session_ui(ui);
+            ui.add_space(14.0);
+            self.tabs_ui(ui);
+        });
+        egui::Frame::NONE.inner_margin(egui::Margin { left: 28, right: 28, top: 4, bottom: 12 }).show(root, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.tab {
+                Tab::Remote => self.remote_tab(ui, &ctx),
+                Tab::Local => self.local_tab(ui, &ctx),
+                Tab::Settings => self.settings_tab(ui, &ctx),
             });
         });
         self.reports_question(&ctx);
     }
 
-    fn connect_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        section(ui, "CONNECT");
+    fn tabs_ui(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (tab, name) in [(Tab::Remote, "Remote access"), (Tab::Local, "Local network"), (Tab::Settings, "Settings")] {
+                let selected = self.tab == tab;
+                let text = RichText::new(name).size(15.0).strong().color(if selected { Color32::WHITE } else { style::MUTED });
+                let button = egui::Button::new(text)
+                    .fill(if selected { style::PANEL } else { Color32::TRANSPARENT })
+                    .min_size(Vec2::new(0.0, 34.0));
+                if ui.add(button).clicked() {
+                    self.tab = tab;
+                }
+            }
+        });
+        let rect = ui.available_rect_before_wrap();
+        ui.painter().hline(rect.x_range(), rect.top(), egui::Stroke::new(1.0, style::PANEL));
+    }
+
+    /// The session being opened or open, and why the last one ended: whatever the tab.
+    fn session_ui(&mut self, ui: &mut egui::Ui) {
+        match &self.session.lock().unwrap().phase {
+            Phase::Idle => {}
+            Phase::Connecting(to) => {
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(format!("Connecting to {to}…"));
+                });
+            }
+            Phase::Connected(name) => {
+                ui.add_space(10.0);
+                ui.label(RichText::new(format!("Connected to {name}")).color(style::ACCENT));
+                ui.label(
+                    RichText::new("Use the button at the top of the stream window to disconnect.")
+                        .size(12.0)
+                        .color(style::MUTED),
+                );
+            }
+        }
+        if let Some(e) = &self.error {
+            ui.add_space(10.0);
+            ui.label(RichText::new(e).color(style::DANGER));
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Remote access: the account's computers, through the server
+
+    fn remote_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.store.account.is_none() {
+            section(ui, "YOUR COMPUTERS");
+            self.sign_in_ui(ui, ctx);
+            return;
+        }
+        self.computers_ui(ui, ctx);
+        section(ui, "THIS COMPUTER");
+        if self.service_installed() {
+            self.service_status_ui(ui);
+            return;
+        }
+        let (running, ready, guests, server, error) = {
+            let h = self.host.lock().unwrap();
+            (h.running, h.ready, h.guests.clone(), h.server.clone(), h.error.clone())
+        };
+        let changing = self.sharing.remote != running.remote;
+        let mut on = self.sharing.remote;
+        if ui.add_enabled(!changing, egui::Checkbox::new(&mut on, "Let my computers connect to this one")).changed() {
+            self.sharing.remote = on;
+            self.apply_sharing(ctx);
+        }
+        let email = self.store.account.as_ref().map_or("", |a| a.email.as_str());
+        hint(ui, &format!("Your other computers signed in as {email} can then see and control this one, from anywhere."));
+        hint(ui, "Nobody else can.");
+        if changing {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(if on { "Starting…" } else { "Stopping…" });
+            });
+        } else if running.remote && ready {
+            ui.add_space(4.0);
+            if let Some((ok, text)) = &server {
+                ui.label(RichText::new(text).size(12.0).color(if *ok { style::OK } else { style::DANGER }));
+            }
+            guests_ui(ui, &guests);
+        }
+        if let Some(e) = error {
+            ui.label(RichText::new(e).color(style::DANGER));
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Local network: links
+
+    fn local_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        section(ui, "CONNECT WITH A LINK");
+        hint(ui, "Paste the link someone gave you to their computer.");
+        ui.add_space(4.0);
         let busy = self.busy();
         ui.horizontal(|ui| {
             let width = ui.available_width() - 104.0;
             let edit = ui.add_enabled(
                 !busy,
                 egui::TextEdit::singleline(&mut self.link)
-                    .hint_text("Paste a kessl:// link")
+                    .hint_text("kessl://…")
                     .desired_width(width)
                     .margin(egui::Margin::symmetric(8, 8)),
             );
@@ -744,29 +930,66 @@ impl Launcher {
                 self.connect(ctx, &link);
             }
         });
-        match &self.session.lock().unwrap().phase {
-            Phase::Idle => {}
-            Phase::Connecting(to) => {
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(format!("Connecting to {to}…"));
-                });
-            }
-            Phase::Connected(name) => {
-                ui.add_space(6.0);
-                ui.label(RichText::new(format!("Connected to {name}")).color(style::ACCENT));
-                ui.label(
-                    RichText::new("Use the button at the top of the stream window to disconnect.")
-                        .size(12.0)
-                        .color(style::MUTED),
-                );
-            }
+        self.recent_ui(ui, ctx);
+        section(ui, "THIS COMPUTER");
+        if self.service_installed() {
+            self.service_link_ui(ui, ctx);
+            return;
         }
-        if let Some(e) = &self.error {
+        let (running, ready, link, guests, error) = {
+            let h = self.host.lock().unwrap();
+            (h.running, h.ready, h.link.clone(), h.guests.clone(), h.error.clone())
+        };
+        let changing = self.sharing.link != running.link;
+        let mut on = self.sharing.link;
+        if ui.add_enabled(!changing, egui::Checkbox::new(&mut on, "Let people on this network connect with a link")).changed() {
+            self.sharing.link = on;
+            self.apply_sharing(ctx);
+        }
+        hint(ui, "Kessl makes a link to this computer.");
+        hint(ui, "Anyone who has the link can see and control it. Give it only to people you trust.");
+        hint(ui, "It works on this network only. Turn this off to stop the link: the next one will be new.");
+        if changing {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(if on { "Starting…" } else { "Stopping…" });
+            });
+        } else if let (true, true, Some(link)) = (running.link, ready, &link) {
             ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.add(primary_button("Copy the link")).clicked() {
+                    kessl_ui::clipboard::set_text(&link.to_string());
+                    self.copied = Some(Instant::now());
+                }
+                ui.label(RichText::new(format!("{}:{}", link.host, link.port)).color(style::MUTED));
+                self.copied_ui(ui, ctx);
+            });
+            guests_ui(ui, &guests);
+        }
+        if let Some(e) = error {
             ui.label(RichText::new(e).color(style::DANGER));
         }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Settings
+
+    fn settings_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        self.options_ui(ui);
+        section(ui, "STARTUP");
+        let mut autostart = crate::protocol::autostart();
+        if ui
+            .add_enabled(!self.service_installed(), egui::Checkbox::new(&mut autostart, "Start Kessl when I sign in to Windows"))
+            .changed()
+            && let Err(e) = crate::protocol::set_autostart(autostart)
+        {
+            self.error = Some(format!("{e:#}"));
+        }
+        hint(ui, "It waits in the notification area, and lets your computers connect to this one.");
+        ui.add_space(6.0);
+        self.service_setting_ui(ui, ctx);
+        self.app_ui(ui);
+        self.reports_ui(ui);
     }
 
     fn computers_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -804,9 +1027,9 @@ impl Launcher {
                         ui.vertical(|ui| {
                             ui.label(RichText::new(&c.name).strong().color(Color32::WHITE));
                             let state = match (this, c.online) {
-                                (true, true) => "This computer · shared".to_string(),
+                                (true, true) => "This computer · online".to_string(),
                                 (true, false) => "This computer".to_string(),
-                                (false, true) => "Shared".to_string(),
+                                (false, true) => "Online".to_string(),
                                 (false, false) => match c.last_seen {
                                     Some(t) => format!("Offline · seen {}", ago(t.max(0) as u64)),
                                     None => "Offline".to_string(),
@@ -900,7 +1123,7 @@ impl Launcher {
     fn recent_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         section(ui, "RECENT");
         if self.store.recent.is_empty() {
-            ui.label(RichText::new("Computers you connect to appear here.").color(style::MUTED));
+            ui.label(RichText::new("Computers you connect to with a link appear here.").color(style::MUTED));
             return;
         }
         let busy = self.busy();
@@ -944,10 +1167,12 @@ impl Launcher {
     }
 
     fn options_ui(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(12.0);
+        section(ui, "STREAM");
+        hint(ui, "How the computers you connect to are shown.");
+        ui.add_space(4.0);
         let before = self.store.settings.clone();
         let s = &mut self.store.settings;
-        egui::CollapsingHeader::new(RichText::new("Options").strong()).default_open(false).show(ui, |ui| {
+        {
             egui::Grid::new("options").num_columns(2).spacing([16.0, 8.0]).show(ui, |ui| {
                 ui.label("Bitrate (most)");
                 ui.add(egui::Slider::new(&mut s.bitrate_mbps, 2..=100).suffix(" Mbit/s"));
@@ -972,7 +1197,7 @@ impl Launcher {
             ui.checkbox(&mut s.input, "Control the keyboard and mouse");
             ui.checkbox(&mut s.all_displays, "Show every display (one window each)");
             ui.checkbox(&mut s.fullscreen, "Start in fullscreen");
-        });
+        }
         if self.store.settings != before {
             self.save_settings();
         }
@@ -983,7 +1208,7 @@ impl Launcher {
         let mut keep = !self.store.quit_on_close;
         if ui
             .checkbox(&mut keep, "Keep Kessl running in the notification area when I close this window")
-            .on_hover_text("Sharing goes on, and the icon's menu shares, copies the link or quits")
+            .on_hover_text("This computer stays reachable, and the icon's menu opens Kessl or quits")
             .changed()
         {
             self.store.quit_on_close = !keep;
@@ -1022,7 +1247,7 @@ impl Launcher {
             ui.label(format!("They help fix Kessl. {REPORTS_CONTENT}"));
             ui.add_space(8.0);
             ui.label(
-                RichText::new("You can change this at any time under Reports, at the bottom of this window.")
+                RichText::new("You can change this at any time under Settings, then Reports.")
                     .size(12.0)
                     .color(style::MUTED),
             );
@@ -1051,8 +1276,9 @@ impl Launcher {
     /// Installs (`on`) or removes the service, as administrator (Windows asks), on a thread.
     fn set_service(&mut self, ctx: &egui::Context, on: bool) {
         // the service takes the port and the account this launcher's host has
-        if on && let Some(stop) = self.stop_host.take() {
-            let _ = stop.send(());
+        if on {
+            self.sharing = Sharing::default();
+            self.apply_sharing(ctx);
         }
         {
             let mut s = self.service.lock().unwrap();
@@ -1060,8 +1286,7 @@ impl Launcher {
             s.error = None;
         }
         let args = if on {
-            let link = if self.store.share_link { " --share-link" } else { "" };
-            format!("service install{link} --from \"{}\"", kessl_net::identity::default_config_dir().display())
+            format!("service install --from \"{}\"", kessl_net::identity::default_config_dir().display())
         } else {
             "service uninstall".to_string()
         };
@@ -1081,43 +1306,46 @@ impl Launcher {
         });
     }
 
-    /// The service checkbox; returns whether the service shares this computer (then the rest of
-    /// the section is about it).
-    fn service_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) -> bool {
-        let (state, changing, error, status, link) = {
-            let mut s = self.service.lock().unwrap();
-            if s.changing.is_none() && s.checked.elapsed() > Duration::from_secs(2) {
-                s.state = service::state();
-                s.checked = Instant::now();
-            }
-            // the host's state, every 2 s while the service runs
-            if s.state != service::State::Running {
-                s.status = None;
-                s.link = None;
-            } else if !s.asking && s.asked.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
-                s.asking = true;
-                let (state, ctx) = (self.service.clone(), ctx.clone());
-                std::thread::spawn(move || {
-                    let (status, link) = service_status();
-                    let mut s = state.lock().unwrap();
-                    (s.status, s.link, s.asking, s.asked) = (Some(status), link, false, Some(Instant::now()));
-                    ctx.request_repaint();
-                });
-            }
-            (s.state, s.changing, s.error.clone(), s.status.clone(), s.link.clone())
+    /// Asks the service's state now and then (and its host's, every 2 s while it runs).
+    fn poll_service(&mut self, ctx: &egui::Context) {
+        let mut s = self.service.lock().unwrap();
+        if s.changing.is_none() && s.checked.elapsed() > Duration::from_secs(2) {
+            s.state = service::state();
+            s.checked = Instant::now();
+        }
+        if s.state != service::State::Running {
+            s.status = None;
+            s.link = None;
+        } else if !s.asking && s.asked.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+            s.asking = true;
+            let (state, ctx) = (self.service.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let (status, link) = service_status();
+                let mut s = state.lock().unwrap();
+                (s.status, s.link, s.asking, s.asked) = (Some(status), link, false, Some(Instant::now()));
+                ctx.request_repaint();
+            });
+        }
+        if s.state != service::State::NotInstalled || s.changing.is_some() {
+            ctx.request_repaint_after(Duration::from_secs(2));
+        }
+    }
+
+    /// The service checkbox (Settings).
+    fn service_setting_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let (state, changing, error) = {
+            let s = self.service.lock().unwrap();
+            (s.state, s.changing, s.error.clone())
         };
-        ctx.request_repaint_after(Duration::from_secs(2));
         let mut on = changing.unwrap_or(state != service::State::NotInstalled);
-        let checkbox = egui::Checkbox::new(&mut on, "Share from Windows startup, sign-in screen included (service)");
-        if ui
-            .add_enabled(changing.is_none(), checkbox)
-            .on_hover_text(
-                "Installs the Kessl service (Windows asks for administrator rights): guests reach this computer \
-                 even when nobody is signed in, and can use UAC prompts and Ctrl+Alt+Del",
-            )
-            .changed()
-        {
+        let checkbox = egui::Checkbox::new(&mut on, "Let my computers in from Windows startup, sign-in screen included");
+        if ui.add_enabled(changing.is_none() && self.store.account.is_some(), checkbox).changed() {
             self.set_service(ctx, on);
+        }
+        hint(ui, "Installs the Kessl service (Windows asks for administrator rights).");
+        hint(ui, "Your computers can then reach this one even when nobody is signed in, and use UAC prompts and Ctrl+Alt+Del.");
+        if self.store.account.is_none() && state == service::State::NotInstalled {
+            hint(ui, "Sign in first, under Remote access.");
         }
         if let Some(installing) = changing {
             ui.horizontal(|ui| {
@@ -1128,68 +1356,56 @@ impl Launcher {
         if let Some(e) = error {
             ui.label(RichText::new(e).color(style::DANGER));
         }
-        if state == service::State::NotInstalled || changing == Some(false) {
-            return false;
-        }
+    }
+
+    /// This computer, shared by the service (Remote access).
+    fn service_status_ui(&mut self, ui: &mut egui::Ui) {
+        let (state, status) = {
+            let s = self.service.lock().unwrap();
+            (s.state, s.status.clone())
+        };
         let text = match state {
-            service::State::Running => "The Kessl service shares this computer, from Windows startup.",
+            service::State::Running => "The Kessl service lets your computers in, from Windows startup.",
             service::State::Starting => "The Kessl service is starting…",
             _ => "The Kessl service is installed, but stopped (Services, or kessl-cli service status).",
         };
         ui.label(RichText::new(text).color(if state == service::State::Running { style::OK } else { style::MUTED }));
-        if state != service::State::Running {
-            return true;
-        }
-        // the service got the identity of the user who installed it: their link is its link
-        let accepts_link = matches!(&status, Some(Ok(s)) if s.share_link);
-        ui.add_space(4.0);
-        match &link {
-            Some(link) => {
-                ui.horizontal(|ui| {
-                    if ui.add(primary_button("Copy link")).on_hover_text("The link holds the access key").clicked() {
-                        kessl_ui::clipboard::set_text(&link.to_string());
-                        self.copied = Some(Instant::now());
-                    }
-                    self.copied_ui(ui, ctx);
-                });
-            }
-            None if accepts_link => {
-                ui.label(
-                    RichText::new("Another user installed the service: its link is theirs (kessl-cli service status, as administrator).")
-                        .size(12.0)
-                        .color(style::MUTED),
-                );
-            }
-            None => {}
-        }
+        hint(ui, "Files are exchanged as the user signed in at the screen. Change it under Settings.");
         match &status {
             Some(Ok(s)) => {
-                let guests = match s.guests.len() {
-                    0 => "No guest connected".to_string(),
-                    _ => format!("Connected: {}", s.guests.join(", ")),
-                };
-                ui.label(RichText::new(guests).size(12.0).color(style::MUTED));
                 if let Some((ok, text)) = &s.server {
                     ui.label(RichText::new(text).size(12.0).color(if *ok { style::OK } else { style::DANGER }));
                 }
+                guests_ui(ui, &s.guests);
             }
             Some(Err(e)) => {
                 ui.label(RichText::new(e).size(12.0).color(style::MUTED));
             }
             None => {}
         }
-        ui.add_space(4.0);
-        let who = if accepts_link {
-            "Your computers and anyone with the link can see and control this computer."
-        } else {
-            "Your computers can see and control this computer."
+    }
+
+    /// The service's link, if it was installed to accept one (Local network).
+    fn service_link_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let (accepts, link) = {
+            let s = self.service.lock().unwrap();
+            (matches!(&s.status, Some(Ok(st)) if st.share_link), s.link.clone())
         };
-        ui.label(
-            RichText::new(format!("{who} Files are exchanged as the user signed in at the screen (not at the sign-in screen)."))
-                .size(12.0)
-                .color(style::MUTED),
-        );
-        true
+        match (accepts, link) {
+            (_, Some(link)) => {
+                ui.label("The Kessl service lets anyone with this computer's link connect, on this network.");
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.add(primary_button("Copy the link")).clicked() {
+                        kessl_ui::clipboard::set_text(&link.to_string());
+                        self.copied = Some(Instant::now());
+                    }
+                    self.copied_ui(ui, ctx);
+                });
+            }
+            (true, None) => hint(ui, "The Kessl service accepts a link, set up by another user (kessl-cli service status)."),
+            (false, None) => hint(ui, "The Kessl service shares this computer with your computers only: no link."),
+        }
     }
 
     /// "Copied", for two seconds after a copy.
@@ -1203,121 +1419,17 @@ impl Launcher {
             }
         }
     }
+}
 
-    /// The share link setting: off unless turned on, with what it means. Turning it on makes a
-    /// new link (links shared before stay refused). Not while sharing: it applies at the start.
-    fn share_link_ui(&mut self, ui: &mut egui::Ui, running: bool) {
-        let mut on = self.store.share_link;
-        let checkbox = egui::Checkbox::new(&mut on, "Accept the share link");
-        let hint = if running {
-            "Stop sharing to change it"
-        } else {
-            "Anyone holding the link can see and control this computer, on this network or through an open port. \
-             Turning it on makes a new link."
-        };
-        if ui.add_enabled(!running, checkbox).on_hover_text(hint).on_disabled_hover_text(hint).changed() {
-            if on {
-                let dir = kessl_net::identity::default_config_dir();
-                if let Err(e) = kessl_net::identity::HostIdentity::load_or_create(&dir, true) {
-                    self.error = Some(format!("cannot make a new link: {e:#}"));
-                    return;
-                }
-                tracing::info!("the share link is accepted (new link)");
-            }
-            self.store.share_link = on;
-            self.save_settings();
-        }
-        if self.store.share_link {
-            ui.label(
-                RichText::new("Anyone holding the link controls this computer: send it only to people you trust.")
-                    .size(12.0)
-                    .color(style::DANGER),
-            );
-        }
-    }
+/// A short explanation under a setting.
+fn hint(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).size(12.0).color(style::MUTED));
+}
 
-    fn share_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        section(ui, "SHARE THIS COMPUTER");
-        if self.service_ui(ui, ctx) {
-            return;
-        }
-        let (running, ready, link, guests, error, server) = {
-            let h = self.host.lock().unwrap();
-            (h.running, h.ready, h.link.clone(), h.guests.clone(), h.error.clone(), h.server.clone())
-        };
-        let mut autostart = crate::protocol::autostart();
-        if ui
-            .checkbox(&mut autostart, "Share this computer when I sign in to Windows")
-            .on_hover_text("Starts Kessl in the notification area, sharing, so you can reach this computer unattended")
-            .changed()
-            && let Err(e) = crate::protocol::set_autostart(autostart)
-        {
-            self.error = Some(format!("{e:#}"));
-        }
-        self.share_link_ui(ui, running);
-        if !running && crate::protocol::autostart() {
-            ui.label(
-                RichText::new("It shares in the background from the next sign-in; Start sharing below is for now.")
-                    .size(12.0)
-                    .color(style::MUTED),
-            );
-        }
-        if !running {
-            let signed_in = self.store.account.is_some();
-            let text = match (signed_in, self.store.share_link) {
-                (true, false) => "While sharing is on, your computers can see and control this computer.",
-                (true, true) => "While sharing is on, your computers and anyone with the link can see and control this computer.",
-                (false, true) => "While sharing is on, anyone with the link can see and control this computer.",
-                (false, false) => "Sign in above so that your computers can reach this one, or accept the share link.",
-            };
-            ui.label(RichText::new(text).color(style::MUTED));
-            ui.add_space(6.0);
-            let can_share = signed_in || self.store.share_link;
-            if ui
-                .add_enabled(can_share, primary_button("Start sharing"))
-                .on_disabled_hover_text("Nobody could connect: sign in, or accept the share link")
-                .clicked()
-            {
-                self.start_hosting(ctx);
-            }
-            if let Some(e) = error {
-                ui.label(RichText::new(e).color(style::DANGER));
-            }
-            return;
-        }
-        if !ready {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("Starting…");
-            });
-            return;
-        }
-        if let Some(link) = &link {
-            ui.label(format!("Sharing on {}:{}: the link works on this network", link.host, link.port));
-        }
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            if let Some(link) = &link
-                && ui.add(primary_button("Copy link")).on_hover_text("The link holds the access key").clicked()
-            {
-                kessl_ui::clipboard::set_text(&link.to_string());
-                self.copied = Some(Instant::now());
-            }
-            if ui.button("Stop sharing").clicked()
-                && let Some(stop) = self.stop_host.take()
-            {
-                let _ = stop.send(());
-            }
-            self.copied_ui(ui, ctx);
-        });
-        ui.add_space(4.0);
-        let text = match guests.len() {
-            0 => "No guest connected".to_string(),
-            _ => format!("Connected: {}", guests.join(", ")),
-        };
-        ui.label(RichText::new(text).size(12.0).color(style::MUTED));
-        if let Some((ok, text)) = &server {
-            ui.label(RichText::new(text).size(12.0).color(if *ok { style::OK } else { style::DANGER }));
-        }
-    }
+fn guests_ui(ui: &mut egui::Ui, guests: &[String]) {
+    let text = match guests.len() {
+        0 => "No one is connected".to_string(),
+        _ => format!("Connected: {}", guests.join(", ")),
+    };
+    ui.label(RichText::new(text).size(12.0).color(style::MUTED));
 }

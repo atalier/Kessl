@@ -26,20 +26,21 @@ Everything Kessl does, for people who use it. To get started, see the
 
 ## The launcher
 
-Starting Kessl opens the **launcher** window:
+Starting Kessl opens the **launcher** window, in three tabs:
 
-- **Connect**: paste a `kessl://` link.
-- **Your computers**: sign in to a server, then connect to any of your computers.
-- **Recent**: the hosts you connected to before (their links are stored encrypted for your
-  Windows user).
-- **Options**: the most bitrate, the frame rate, the codec, whether to lower the bitrate on a
-  slow network, control or watch only, every display at once, fullscreen.
-- **Share this computer**: start sharing, accept the share link (off by default) and copy it.
-- **App** and **Reports**: tray behaviour, and whether reports are sent.
+- **Remote access**: sign in to a server, connect to any of your computers, and **Let my
+  computers connect to this one**.
+- **Local network**: paste a `kessl://` link, the computers you connected to with one (their
+  links are stored encrypted for your Windows user), and **Let people on this network connect
+  with a link**.
+- **Settings**: the stream (the most bitrate, the frame rate, the codec, whether to lower the
+  bitrate on a slow network, control or watch only, every display at once, fullscreen),
+  startup, the notification area, and whether reports are sent.
 
-Closing the launcher keeps Kessl running in the **notification area** (sharing goes on, and
-open sessions stay open). Click its icon to show the window again, or right-click it to share,
-copy the share link (when it is accepted), or **Quit Kessl**. Untick **Keep Kessl running in the notification area
+Closing the launcher keeps Kessl running in the **notification area** (this computer stays
+reachable, and open sessions stay open). Click its icon to show the window again, or
+right-click it to let your computers connect or not, copy this computer's link (when it is on),
+or **Quit Kessl**. Untick **Keep Kessl running in the notification area
 when I close this window** to quit when the window closes.
 
 ## Ways to connect
@@ -53,35 +54,37 @@ link on your own network is something you turn on.
 **Sign in** shows a code and opens your browser on the server: sign in there (password or
 single sign-on), check that the code matches, and approve. The app never sees your password.
 Each computer signed in to the same account then lists the others under **Your computers**.
-They connect from anywhere, with no port to open on either side.
+Those where **Let my computers connect to this one** is ticked show as online: the others
+connect to them from anywhere, with no port to open on either side.
 
 You can sign a computer out from the server's web page at any time (a lost laptop, say), and
 an administrator can too.
 
 ### Share link
 
-Off by default. Tick **Accept the share link** under **Share this computer** (or run
-`kessl-cli host --share-link`), then **Start sharing**: you get a link such as
+Off by default. In the **Local network** tab, tick **Let people on this network connect with a
+link** (or run `kessl-cli host --share-link`): **Copy the link** gives a link such as
 `kessl://192.168.1.20:9420/?k=…&fp=…`. It holds an access token and the host's certificate
 fingerprint: **anyone holding it can see and control the computer**, so treat it like a
 password. Clicking it (in a chat, an email) opens Kessl and connects.
 
 - The link points straight at the host, never through a server. It works on the local network;
   across the internet, the host's router must forward **UDP 9420** to it.
-- Ticking **Accept the share link** makes a new link: links shared before stay refused. To
-  revoke the links shared so far at any other time, run `kessl-cli host --new-token`.
+- Turning the option off stops the link, and ends the sessions it let in. Turning it on again
+  makes a new link: links given before stay refused. The option is off each time Kessl starts.
+- From the command line, `kessl-cli host --new-token` revokes the links given so far.
 - Links through a server (`…&r=…&s=…`), and the web links to them, from versions before this
   one, are refused.
 
 ## Unattended access
 
-To reach a computer while nobody is in front of it, the launcher has two options under
-**Share this computer**:
+To reach a computer while nobody is in front of it, **Settings** has two options under
+**Startup**. Both let your computers in, never a link.
 
 | Option | Starts | Reaches the sign-in screen, UAC prompts and admin windows |
 |---|---|---|
-| **Share this computer when I sign in to Windows** | when you sign in | No: Kessl runs as you |
-| **Share from Windows startup, sign-in screen included (service)** | when Windows starts | Yes, and Ctrl+Alt+Del |
+| **Start Kessl when I sign in to Windows** | when you sign in | No: Kessl runs as you |
+| **Let my computers in from Windows startup, sign-in screen included** (the service) | when Windows starts | Yes, and Ctrl+Alt+Del |
 
 ### The Kessl service
 
@@ -91,9 +94,8 @@ signs in, so guests can also use the sign-in screen, UAC prompts, elevated windo
 Ctrl+Alt+Del.
 
 - It uses the host identity and the server account of the user who installs it: the computer
-  stays the same one in the account. It accepts the share link only if the launcher's
-  **Accept the share link** is ticked when it is installed (or `kessl-cli service install
-  --share-link`), at the sign-in screen too.
+  stays the same one in the account. It takes no link, unless installed with `kessl-cli service
+  install --share-link` (at the sign-in screen too).
 - When another user signs in, or someone signs out, the service follows the screen; guests
   then reconnect. Signing in at the sign-in screen keeps the connection.
 - Files are exchanged as the user signed in at the screen, never as the system account. At the
@@ -172,7 +174,7 @@ A red **REC** mark shows while it records. Sound is not recorded.
 ## Quality and network
 
 The host fits the video to the network of each guest: on congestion it lowers the bitrate,
-then raises it again, up to the most set in **Options** (20 Mbit/s by default). When the
+then raises it again, up to the most set under **Settings** (20 Mbit/s by default). When the
 network cannot keep up, it skips frames rather than letting latency build up. The menu shows
 "X of Y Mbit/s". Untick **Lower the bitrate when the network is slow** to always send the most.
 

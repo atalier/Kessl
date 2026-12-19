@@ -31,7 +31,7 @@ shows the version and the commit it was built from.
 |---|---|
 | `--public-addr <name/ip>` | Address written into the link (default: the primary LAN address) |
 | `--bind <addr:port>` | UDP address to listen on (default `[::]:9420`) |
-| `--share-link` | Accept the share link, and print it: anyone holding it can see and control this computer. Off by default |
+| `--share-link` | Let people connect with this computer's link, and print it. Anyone who has the link can see and control this computer. Off by default |
 | `--new-token` | New access token: revokes every link shared before |
 | `--config-dir <dir>` | Folder of the host certificate and token |
 | `--view-only` | Ignore keyboard, mouse and clipboard from guests |

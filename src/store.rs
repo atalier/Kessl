@@ -112,9 +112,6 @@ pub struct Store {
     pub quit_on_close: bool,
     /// The user was told, once, that a closed launcher stays in the notification area.
     pub tray_explained: bool,
-    /// The launcher's host (and the service, installed from it) accepts the share link: anyone
-    /// holding it can see and control this computer. Off unless the user turns it on.
-    pub share_link: bool,
 }
 
 const MAX_RECENT: usize = 20;
@@ -319,7 +316,6 @@ mod tests {
         assert!(store.recent.is_empty());
         assert!(!store.reports, "reports are off until the user turns them on");
         assert!(!store.reports_asked, "settings of an older version: the user was never asked");
-        assert!(!store.share_link, "the share link is off until the user turns it on");
         assert_eq!(address(&link("::1")), "[::1]:9420");
         assert_eq!(from_hex("0aff"), Some(vec![0x0a, 0xff]));
         assert_eq!(from_hex("0"), None);

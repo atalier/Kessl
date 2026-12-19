@@ -57,7 +57,7 @@ pub struct ServiceConfig {
     pub account: Option<Account>,
     /// Ignore guests' keyboard, mouse and clipboard.
     pub view_only: bool,
-    /// Accept the share link: anyone holding it controls the computer, at the sign-in screen
+    /// Lets people connect with the link: anyone who has it controls the computer, at the sign-in screen
     /// too. Missing (older versions, which always accepted it): off.
     pub share_link: bool,
     /// The install allowed services to send Ctrl+Alt+Del (a Windows policy): the uninstall
@@ -193,8 +193,8 @@ pub fn install(from: &Path, view_only: bool, no_server: bool, share_link: bool) 
     };
     if account.is_none() && !share_link {
         bail!(
-            "nobody could connect to the service: sign in to a Kessl server first (kessl-cli login), or accept the \
-             share link (--share-link)"
+            "nobody could connect to the service: sign in to a Kessl server first (kessl-cli login), or let people \
+             connect with a link (--share-link)"
         );
     }
     let manager = manager(SC_MANAGER_ALL_ACCESS)?;

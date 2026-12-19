@@ -7,7 +7,7 @@ over the phone. Remote access, unattended access, game streaming and remote supp
 you can also self-host.
 
 <p align="center">
-  <img src="docs/images/launcher.png" alt="The Kessl launcher: connect, your computers, share this computer" width="420">
+  <img src="docs/images/launcher.png" alt="The Kessl launcher: remote access to your computers, local network, settings" width="420">
 </p>
 
 - **Low latency, high frame rate.** Hardware video encoding (NVIDIA NVENC, Intel Quick Sync,
@@ -54,18 +54,20 @@ Open **Kessl** from the Start menu.
 
 ### Your own computers, from anywhere
 
-On each of your computers, click **Sign in** (with Kessl's server, `relay.kessl.app`, or your
-own) and approve the sign-in in your browser. Your computers then appear under **Your
-computers**: click **Connect**, wherever you are. Tick **Share from Windows startup** to reach a
-computer even when nobody is signed in to it.
+In the **Remote access** tab of each of your computers, click **Sign in** (with Kessl's server,
+`relay.kessl.app`, or your own) and approve the sign-in in your browser. On the computer to
+reach, tick **Let my computers connect to this one**. It then shows as online under **Your
+computers** on the others: click **Connect**, wherever you are. To reach a computer even when
+nobody is signed in to it, see **Startup** under **Settings**.
 
 ### A share link, on your own network
 
-Off by default. Under **Share this computer**, tick **Accept the share link**, click **Start
-sharing**, then copy the link and send it. Whoever opens it connects: Kessl opens by itself when
-the link is clicked. The link is like a password: anyone holding it can see and control your
-computer while sharing is on. It points straight at your computer, so it works on its network
-(or through a port you open), never through a server.
+Off by default. In the **Local network** tab, tick **Let people on this network connect with a
+link**, then **Copy the link** and send it. Whoever opens it connects: Kessl opens by itself
+when the link is clicked. The link is like a password: anyone who has it can see and control
+your computer while the option is on. It points straight at your computer, so it works on its
+network (or through a port you open), never through a server. Turning the option off stops the
+link; the next one is new.
 
 ### During a session
 

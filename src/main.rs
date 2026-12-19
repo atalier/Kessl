@@ -55,8 +55,8 @@ enum Command {
         /// Generate a new access token, revoking every link shared before.
         #[arg(long)]
         new_token: bool,
-        /// Accept the share link: anyone holding it can see and control this computer (on this
-        /// network, or through an open port).
+        /// Let people connect with this computer's link, and print it. Anyone who has the link can
+        /// see and control this computer (on this network, or through an open port).
         #[arg(long)]
         share_link: bool,
         /// Directory holding the host certificate and token.
@@ -166,8 +166,8 @@ enum ServiceAction {
         /// --share-link: link only).
         #[arg(long)]
         no_server: bool,
-        /// Accept your share link: anyone holding it can see and control this computer, at the
-        /// sign-in screen too.
+        /// Let people connect with this computer's link. Anyone who has it can see and control this
+        /// computer, at the sign-in screen too.
         #[arg(long)]
         share_link: bool,
         /// The user settings to take the identity and account from (default: yours).
@@ -321,7 +321,7 @@ fn main() -> Result<()> {
             if server.is_none() && !share_link {
                 anyhow::bail!(
                     "nobody could connect: sign in to a Kessl server (kessl-cli login) so that your computers can, \
-                     or accept the share link (--share-link)"
+                     or let people connect with a link (--share-link)"
                 );
             }
             let runtime = tokio::runtime::Builder::new_multi_thread()
