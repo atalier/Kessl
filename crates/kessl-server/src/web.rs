@@ -51,6 +51,9 @@ pub fn router(state: AppState) -> Router {
         .route(oidc::CALLBACK_PATH, get(sso_callback))
         .route("/logout", post(logout))
         .route(kessl_proto::server::DEVICE_PAGE, get(device_page).post(device_answer))
+        .route("/computers/{id}", get(computer_page))
+        .route("/computers/{id}/people", post(computer_allow))
+        .route("/computers/{id}/people/{user_id}/remove", post(computer_disallow))
         .route("/computers/{id}/signout", post(computer_signout))
         .route("/account", get(account))
         .route("/account/password", post(change_password))
@@ -129,6 +132,8 @@ impl Done {
             "signedout" => "Every other browser is signed out.",
             "unlinked" => "Single sign-on unlinked.",
             "computer" => "The computer is signed out.",
+            "allowed" => "They can connect now (the person at the computer's screen accepts each session).",
+            "removed" => "Removed: they can no longer connect.",
             _ => return None,
         })
     }
@@ -141,8 +146,60 @@ struct CsrfForm {
 
 async fn dashboard(State(st): State<AppState>, session: Session, Query(done): Query<Done>) -> WebResult {
     let computers = db::computers_of(&st.db, session.user.id).await?;
+    let shared = db::shared_with(&st.db, session.user.id).await?;
     let app = pages::AppDownloads { files: &st.downloads, server_url: &st.cfg.public_url };
-    Ok(pages::dashboard(&session, &computers, |id| st.is_online(id), &app, done.message()).into_response())
+    Ok(pages::dashboard(&session, &computers, &shared, |id| st.is_online(id), &app, done.message()).into_response())
+}
+
+/// One of the session user's computers that can be connected to.
+async fn own_host(st: &AppState, session: &Session, id: i64) -> Result<db::Computer, WebError> {
+    db::own_computer(&st.db, id, session.user.id)
+        .await?
+        .filter(|c| c.can_host)
+        .ok_or(WebError::Denied(StatusCode::NOT_FOUND, "You have no such computer."))
+}
+
+async fn computer_page(State(st): State<AppState>, session: Session, Path(id): Path<i64>, Query(done): Query<Done>) -> WebResult {
+    let computer = own_host(&st, &session, id).await?;
+    let people = db::allowed_users(&st.db, id).await?;
+    Ok(pages::computer(&session, &computer, st.is_online(id), &people, done.message(), None, "").into_response())
+}
+
+#[derive(Deserialize)]
+struct AllowForm {
+    csrf: String,
+    email: String,
+}
+
+async fn computer_allow(State(st): State<AppState>, session: Session, Path(id): Path<i64>, Form(f): Form<AllowForm>) -> WebResult {
+    session.check_csrf(&f.csrf)?;
+    let computer = own_host(&st, &session, id).await?;
+    let problem = match db::allow(&st.db, &computer, &f.email).await? {
+        Ok(user) => {
+            tracing::info!("{} lets {} connect to computer {id}", session.user.email, user.email);
+            return Ok(Redirect::to(&format!("/computers/{id}?done=allowed")).into_response());
+        }
+        Err(db::AllowError::NoSuchUser) => "There is no account with this email on this server: they sign in here first.",
+        Err(db::AllowError::Owner) => "That is your own account: your computers connect without asking.",
+        Err(db::AllowError::NotHost) => "This computer cannot be connected to.",
+    };
+    let people = db::allowed_users(&st.db, id).await?;
+    let page = pages::computer(&session, &computer, st.is_online(id), &people, None, Some(problem), &f.email);
+    Ok((StatusCode::BAD_REQUEST, page).into_response())
+}
+
+async fn computer_disallow(
+    State(st): State<AppState>,
+    session: Session,
+    Path((id, user_id)): Path<(i64, i64)>,
+    Form(f): Form<CsrfForm>,
+) -> WebResult {
+    session.check_csrf(&f.csrf)?;
+    own_host(&st, &session, id).await?;
+    if db::disallow(&st.db, id, user_id).await? {
+        tracing::info!("{} no longer lets user {user_id} connect to computer {id}", session.user.email);
+    }
+    Ok(Redirect::to(&format!("/computers/{id}?done=removed")).into_response())
 }
 
 /// A file of the home page. No sign-in: whoever has the link gets it (see `downloads`).

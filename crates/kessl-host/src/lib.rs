@@ -13,6 +13,7 @@ mod video;
 use anyhow::Result;
 use kessl_net::identity::HostIdentity;
 use kessl_net::rendezvous::{CodeBook, HostLink, OneTimeTokens, RelayBinds};
+pub use kessl_net::rendezvous::{Confirm, GuestRequest};
 use kessl_proto::link::ShareLink;
 use kessl_proto::server::ServerInfo;
 use std::net::SocketAddr;
@@ -44,6 +45,10 @@ pub struct HostConfig {
     /// One-time codes for guests connecting straight to this host: the UI makes them, the host
     /// accepts each once.
     pub codes: Arc<CodeBook>,
+    /// How the person at this computer's screen is asked before another account connects
+    /// through the server (accounts that put it on its allow list). None: they cannot be
+    /// asked, and only this computer's own account connects.
+    pub confirm: Option<Confirm>,
 }
 
 /// Who reads and writes the files guests exchange.
@@ -201,6 +206,7 @@ pub async fn serve(
             tokens: one_time.clone(),
             relays: relays.clone(),
             events: Arc::new(move |state| events(HostEvent::Server(state))),
+            confirm: cfg.confirm.clone(),
         };
         tokio::spawn(kessl_net::rendezvous::host_loop(endpoint.clone(), raw, reg))
     });

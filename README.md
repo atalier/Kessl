@@ -15,9 +15,9 @@ you can also self-host.
 - **Works across the internet without opening ports.** Kessl connects the two computers
   directly (NAT hole punching) and relays the session when no direct path exists.
 - **End-to-end encrypted.** Even when relayed, the server only sees encrypted packets.
-- **Safe by default.** Through a server, only your own computers connect: nothing a stranger
-  could copy, such as a link, opens yours. A share link on your own network is an explicit
-  choice.
+- **Safe by default.** Through a server, your own computers connect, and other accounts only
+  if you list them and someone at the screen accepts. Nothing a stranger could copy, such as a
+  link, opens yours. A share link on your own network is an explicit choice.
 - **Unattended access.** Reach your own computers at any time, sign-in screen and UAC prompts
   included.
 - **Everything you expect:** sound, clipboard, file transfer, several monitors, gamepads (Xbox
@@ -59,6 +59,10 @@ In the **Remote access** tab of each of your computers, click **Sign in** (with 
 reach, click **Enable hosting** (and tick **Host when Kessl starts** to keep it on). It then
 shows as online under **Your computers** on the others: click **Connect**, wherever you are. To
 reach a computer even when nobody is signed in to it, see **Startup** under **Settings**.
+
+To let someone else in, add their account to the computer on the server's web page: they see
+it under **Shared with you**, and each time they connect, the person at the computer's screen
+accepts or refuses.
 
 ### A share link, on your own network
 

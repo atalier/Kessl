@@ -441,7 +441,12 @@ impl Launcher {
         let Some(acc) = self.store.account.clone() else { return };
         let id = computer.id;
         self.pending = None;
-        self.start_session(ctx, computer.name.clone(), move || {
+        // another account's computer: the person there accepts first
+        let label = match &computer.owner {
+            Some(_) => format!("{}: waiting for the person there to accept", computer.name),
+            None => computer.name.clone(),
+        };
+        self.start_session(ctx, label, move || {
             let (server, token) = account::server_account(&acc)?;
             Ok(kessl_client::Target::Computer { server, token, computer_id: id })
         });
@@ -546,6 +551,7 @@ impl Launcher {
             files: kessl_host::FileAccess::Here,
             server: None,
             codes: Default::default(),
+            confirm: Some(crate::confirm::here(false)),
         };
         let acc = self.store.account.clone().filter(|_| wanted.remote);
         let spawned = std::thread::Builder::new().name("kessl-host".into()).spawn(move || {
@@ -1083,7 +1089,13 @@ impl Launcher {
         }
         let busy = self.busy();
         let mut connect = None;
+        let mut shared_header = false;
         for c in &list {
+            if c.owner.is_some() && !shared_header {
+                shared_header = true;
+                ui.add_space(6.0);
+                section(ui, "SHARED WITH YOU");
+            }
             let this = c.id == acc.computer_id;
             egui::Frame::NONE.fill(style::PANEL).corner_radius(8.0).inner_margin(egui::Margin::symmetric(12, 8)).show(
                 ui,
@@ -1096,6 +1108,10 @@ impl Launcher {
                         ui.vertical(|ui| {
                             ui.label(RichText::new(&c.name).strong().color(Color32::WHITE));
                             let state = match (this, c.online) {
+                                _ if c.owner.is_some() => {
+                                    let owner = c.owner.as_ref().map_or("", |o| o.name.as_str());
+                                    if c.online { format!("{owner} · online · they accept each session") } else { format!("{owner} · offline") }
+                                }
                                 (true, true) => "This computer · online".to_string(),
                                 (true, false) => "This computer".to_string(),
                                 (false, true) => "Online".to_string(),
@@ -1121,7 +1137,7 @@ impl Launcher {
         if let Some(e) = error {
             ui.label(RichText::new(e).color(style::DANGER));
         }
-        if list.len() == 1 && fetched.is_some() {
+        if list.iter().filter(|c| c.owner.is_none()).count() == 1 && fetched.is_some() {
             ui.label(
                 RichText::new("Sign in on your other computers with the same account: they appear here.")
                     .size(12.0)

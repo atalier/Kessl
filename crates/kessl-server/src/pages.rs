@@ -1,7 +1,7 @@
 //! HTML pages (server-rendered, no script: the Content-Security-Policy forbids it).
 
 use crate::auth::Session;
-use crate::db::{Attempt, AttemptStats, Computer, DeviceLogin, SessionReportRow, SessionStats, User};
+use crate::db::{AllowedUser, Attempt, AttemptStats, Computer, DeviceLogin, SessionReportRow, SessionStats, SharedComputer, User};
 use crate::downloads::Download;
 use kessl_proto::server::{QualityPoint, SessionReport, Summary};
 use chrono::{DateTime, Utc};
@@ -187,6 +187,7 @@ fn app_downloads(s: &Session, app: &AppDownloads) -> Markup {
 pub fn dashboard(
     s: &Session,
     computers: &[Computer],
+    shared: &[SharedComputer],
     online: impl Fn(i64) -> bool,
     app: &AppDownloads,
     ok: Option<&str>,
@@ -209,7 +210,10 @@ pub fn dashboard(
                         tbody {
                             @for c in computers {
                                 tr {
-                                    td { (c.name) }
+                                    td {
+                                        @if c.can_host { a href=(format!("/computers/{}", c.id)) { (c.name) } }
+                                        @else { (c.name) }
+                                    }
                                     td {
                                         @if !c.can_host { span.muted { "TV / phone (connects only)" } }
                                         @else if online(c.id) { span.badge.ok { "Shared" } } @else { span.muted { "Offline" } }
@@ -227,9 +231,94 @@ pub fn dashboard(
                         }
                     }
                 }
-                p.muted { "Signing a computer out stops its app from reaching your account until it signs in again." }
+                p.muted {
+                    "Open a computer to choose who it is shared with. Signing a computer out stops its app from \
+                     reaching your account until it signs in again."
+                }
+            }
+            @if !shared.is_empty() {
+                h2 { "Shared with you" }
+                div.card.flush {
+                    table {
+                        thead { tr { th { "Name" } th { "Owner" } th { "Status" } th { "Last seen" } } }
+                        tbody {
+                            @for c in shared {
+                                tr {
+                                    td { (c.computer.name) }
+                                    td { (c.owner_name) " " span.muted { (c.owner_email) } }
+                                    td {
+                                        @if online(c.computer.id) { span.badge.ok { "Shared" } } @else { span.muted { "Offline" } }
+                                    }
+                                    td.muted { (ago(&c.computer.last_seen_at)) }
+                                }
+                            }
+                        }
+                    }
+                }
+                p.muted { "Connect from the Kessl app: the person at the computer's screen accepts each session." }
             }
             (app_downloads(s, app))
+        },
+    )
+}
+
+/// One of the user's computers and who it is shared with.
+pub fn computer(
+    s: &Session,
+    c: &Computer,
+    online: bool,
+    people: &[AllowedUser],
+    ok: Option<&str>,
+    error: Option<&str>,
+    email: &str,
+) -> Markup {
+    let base = format!("/computers/{}", c.id);
+    page(
+        &c.name,
+        Some(s),
+        html! {
+            p.crumbs { a href="/" { "Computers" } " / " (c.name) }
+            h1 { (c.name) }
+            (notice(ok, error))
+            div.card {
+                dl.facts {
+                    dt { "Status" } dd { @if online { span.badge.ok { "Shared" } } @else { span.muted { "Offline" } } }
+                    dt { "Last seen" } dd { (ago(&c.last_seen_at)) }
+                    dt { "Signed in" } dd { (date(&c.created_at)) }
+                }
+            }
+            div.card {
+                h2 { "Shared with" }
+                p.muted { "They connect from their own account. Someone at the screen accepts each session." }
+                @if people.is_empty() {
+                    p { "Nobody else." }
+                } @else {
+                    table {
+                        thead { tr { th { "Name" } th { "Email" } th { "Added" } th {} } }
+                        tbody {
+                            @for p in people {
+                                tr {
+                                    td { (p.name) }
+                                    td { (p.email) }
+                                    td.muted { (date(&p.added_at)) }
+                                    td.actions {
+                                        form method="post" action=(format!("{base}/people/{}/remove", p.user_id)) {
+                                            (csrf(s))
+                                            button.link type="submit" { "Remove" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    p.muted { "Removing someone does not end a session already started." }
+                }
+                form.stack method="post" action=(format!("{base}/people")) {
+                    (csrf(s))
+                    label { "Email of their account on this server" input type="email" name="email" value=(email) required; }
+                    button.primary type="submit" { "Let them connect" }
+                }
+            }
         },
     )
 }

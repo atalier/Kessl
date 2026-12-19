@@ -82,10 +82,15 @@ pub struct Me {
     pub user: UserInfo,
 }
 
-/// `GET /api/v1/computers`: the account's computers.
+/// `GET /api/v1/computers`: the account's computers, and those other accounts let it connect
+/// to.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Computers {
     pub computers: Vec<Computer>,
+    /// Computers of other accounts that put this one on their allow list (the person at their
+    /// screen accepts each session). Missing from older servers; older apps ignore it.
+    #[serde(default)]
+    pub shared: Vec<Computer>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +101,9 @@ pub struct Computer {
     pub online: bool,
     /// Unix seconds.
     pub last_seen: Option<i64>,
+    /// The computer's account, when it is not the caller's own (see [`Computers::shared`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<UserInfo>,
 }
 
 // `POST /api/v1/logout`: forgets the calling app's token (empty answer).

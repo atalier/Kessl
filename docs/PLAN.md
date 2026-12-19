@@ -55,9 +55,10 @@ GUEST   kyproto video endpoint ◄───────────────�
   increase). When the send buffer holds more than 100 ms of video it skips frames, resuming on a
   keyframe, rather than letting latency build up.
 - **Security**: the host has a self-signed certificate, which guests pin by its SHA-256
-  fingerprint, and checks a token from each guest: a one-time token from the server for a
-  computer of the account, or the share link's access token when the host's user accepts links
-  (off by default).
+  fingerprint, and checks a token from each guest: a one-time token from the server (for a
+  computer of the account, or an account on the host's allow list once the person at the
+  screen accepted), or the share link's access token when the host's user accepts links (off by
+  default).
 
 ## Connecting across the internet
 
@@ -78,7 +79,17 @@ Kyber assumes a reachable address, so Kessl adds its own rendezvous and relay:
    sees encrypted packets: the session is the same end-to-end encrypted Kyber session.
 
 Accounts sign in through the browser (a device code, so single sign-on works too). Only
-signed-in apps use the rendezvous and the relay, and a user reaches only their own computers.
+signed-in apps use the rendezvous and the relay. A user reaches their own computers, and the
+computers whose owners put them on their allow list.
+
+**Other accounts.** Each computer has an allow list on the server (`computer_access`, edited on
+its web page by its owner). The server routes a guest only to its own computers, or to a
+computer that lists it. For a listed account it first sends the host the guest's identity
+(`Incoming` with an `account`) and holds the route back. The host asks the person at its screen
+in a process of its own (`kessl ask`: as the signed-in user under the service, so nobody signed
+in means refused), and answers (`Answer`). The guest gets its route only on a yes; a no, no
+answer within 30 s, or no answer from the host at all within 45 s refuses it. Hosts say whether
+they can ask (`Host { confirm }`): older ones cannot, and are sent only their owner's guests.
 
 **No guests without an account.** Earlier versions routed guests holding a share link or a
 one-time code through the server. Anyone holding a copied link could then control the
@@ -103,6 +114,7 @@ only when the host's user turns them on.
   sound.
 - Accounts with single sign-on, rendezvous, hole punching and relay; share links on the local
   network (off by default).
+- Other accounts of the same server, per computer, with a question to the person at the screen.
 - Adaptive bitrate and frame skipping.
 - File transfer both ways, session recording (MP4, no re-encoding), several guests with shared
   control.
@@ -119,8 +131,6 @@ Not in a fixed order; contributions are welcome on any of these.
 - Android phone and tablet app (touch input).
 
 **Access control**
-- Letting other accounts of the same server in: an allow list per computer, and a confirmation
-  by the person at the host's screen for each session.
 - Organisations: members with the right role share some computers as owners.
 - Local network discovery, with one-time codes, for guests without an account (the Android TV
   app included).

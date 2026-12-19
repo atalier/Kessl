@@ -3,6 +3,10 @@
 //! request, a relay port. Only accounts connect: guests without one (share links and one-time
 //! codes through the server, in older versions) are refused. Each guest request is journaled
 //! (`connections`): its result, as the guest reports it, makes the connection statistics.
+//!
+//! A computer's owner is routed at once. Another account on the computer's allow list waits
+//! (a [`Pending`] session) until the person at the host's screen answers, and is only sent to
+//! hosts that ask (older ones would let it in unasked).
 
 use crate::connections::{Journal, Side};
 use crate::relay::Relay;
@@ -20,6 +24,16 @@ use tokio::sync::mpsc;
 
 /// Addresses of an app given to its peer: its public one, then a few local ones.
 const MAX_CANDIDATES: usize = 6;
+/// How long a guest of another account waits for the host's answer (the host gives up asking
+/// sooner: this is for a host that never answers).
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// To an app's connection, from elsewhere in the server.
+enum Push {
+    Msg(ServerMsg),
+    /// To a guest: its route to `computer_id`, once its host accepted it.
+    Routed { computer_id: i64, route: ServerMsg },
+}
 
 struct Host {
     conn_id: u64,
@@ -29,13 +43,30 @@ struct Host {
     public: SocketAddr,
     fingerprint: String,
     candidates: Vec<SocketAddr>,
-    tx: mpsc::UnboundedSender<ServerMsg>,
+    /// Asks the person at its screen before letting in another account.
+    confirm: bool,
+    tx: mpsc::UnboundedSender<Push>,
     conn: quinn::Connection,
+}
+
+/// A guest of another account waiting for the host's answer.
+struct Pending {
+    computer_id: i64,
+    host_conn: u64,
+    host_tx: mpsc::UnboundedSender<Push>,
+    host: Side,
+    guest_conn: u64,
+    guest_user: i64,
+    guest_tx: mpsc::UnboundedSender<Push>,
+    guest: Side,
+    route: ServerMsg,
 }
 
 /// Sharing hosts, by computer id.
 pub struct Hub {
     hosts: Mutex<HashMap<i64, Host>>,
+    /// Sessions waiting for their host's answer.
+    pending: Mutex<HashMap<u64, Pending>>,
     next_id: AtomicU64,
     relay: Option<Arc<Relay>>,
     journal: Journal,
@@ -64,6 +95,44 @@ impl Hub {
 
     fn next_id(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Ends the pending sessions `which` selects: the guest is told `why`, the host stops asking.
+    fn end_pending(&self, which: impl Fn(u64, &Pending) -> bool, why: impl Fn(&Pending) -> String) {
+        let ended: Vec<(u64, Pending)> = {
+            let mut pending = self.pending.lock().unwrap();
+            let sessions: Vec<u64> = pending.iter().filter(|(s, p)| which(**s, p)).map(|(s, _)| *s).collect();
+            sessions.into_iter().filter_map(|s| pending.remove(&s).map(|p| (s, p))).collect()
+        };
+        for (session, p) in ended {
+            let message = why(&p);
+            tracing::info!("session {session} to {}: {message}", p.host.name);
+            let _ = p.host_tx.send(Push::Msg(ServerMsg::Cancelled { session }));
+            let _ = p.guest_tx.send(Push::Msg(ServerMsg::Error { message: message.clone() }));
+            self.journal.refused(p.guest_user, p.guest, &message);
+        }
+    }
+
+    /// The host's answer for a pending session (only from the connection it was asked on).
+    fn answer(&self, session: u64, host_conn: u64, accept: bool) {
+        let p = {
+            let mut pending = self.pending.lock().unwrap();
+            if !pending.get(&session).is_some_and(|p| p.host_conn == host_conn) {
+                return; // given up, timed out, or not this host's
+            }
+            pending.remove(&session).expect("checked")
+        };
+        if accept {
+            tracing::info!("{} accepted session {session}", p.host.name);
+            self.journal.opened(p.guest_user, session, p.guest, p.host);
+            let _ = p.guest_tx.send(Push::Routed { computer_id: p.computer_id, route: p.route });
+        } else {
+            // declined, or nobody answered in time (the host does not say which)
+            let message = format!("The person at {} did not accept the connection.", p.host.name);
+            tracing::info!("{} did not accept session {session}", p.host.name);
+            let _ = p.guest_tx.send(Push::Msg(ServerMsg::Error { message: message.clone() }));
+            self.journal.refused(p.guest_user, p.guest, &message);
+        }
     }
 }
 
@@ -110,7 +179,7 @@ pub async fn bind(
     transport.max_concurrent_uni_streams(0u32.into());
     config.transport_config(Arc::new(transport));
     let endpoint = quinn::Endpoint::server(config, bind).with_context(|| format!("cannot bind UDP {bind}"))?;
-    let hub = Arc::new(Hub { hosts: Mutex::default(), next_id: AtomicU64::new(1), relay, journal, fingerprint });
+    let hub = Arc::new(Hub { hosts: Mutex::default(), pending: Mutex::default(), next_id: AtomicU64::new(1), relay, journal, fingerprint });
     Ok((hub, endpoint))
 }
 
@@ -201,31 +270,49 @@ async fn handle(st: AppState, conn: quinn::Connection) -> Result<()> {
     });
     let hub = st.rdv.clone();
     let conn_id = hub.next_id();
-    let (tx, mut pushed) = mpsc::unbounded_channel::<ServerMsg>();
+    let (tx, mut pushed) = mpsc::unbounded_channel::<Push>();
     let mut hosting = false;
     // sessions this app opened, to the host computer
     let mut sessions: HashMap<u64, i64> = HashMap::new();
     let peer = Peer { app: &app, version, conn: &conn, conn_id, public };
-    loop {
-        let reply = tokio::select! {
-            msg = msgs.recv() => match msg {
-                Some(msg) => handle_msg(&hub, &peer, &tx, &mut hosting, &mut sessions, msg),
-                None => break,
-            },
-            Some(msg) = pushed.recv() => Some(msg),
-        };
-        if let Some(reply) = reply {
-            send.write_all(&rdv::encode(&reply)).await?;
+    let result = async {
+        loop {
+            let reply = tokio::select! {
+                msg = msgs.recv() => match msg {
+                    Some(msg) => handle_msg(&st, &hub, &peer, &tx, &mut hosting, &mut sessions, msg).await,
+                    None => break,
+                },
+                Some(push) = pushed.recv() => match push {
+                    Push::Msg(msg) => Some(msg),
+                    Push::Routed { computer_id, route } => {
+                        if let ServerMsg::Route { session, .. } = &route {
+                            sessions.insert(*session, computer_id);
+                        }
+                        Some(route)
+                    }
+                },
+            };
+            if let Some(reply) = reply {
+                send.write_all(&rdv::encode(&reply)).await?;
+            }
         }
+        anyhow::Ok(())
     }
+    .await;
+    // as a guest: gave up waiting for an answer
+    hub.end_pending(|_, p| p.guest_conn == conn_id, |_| "The guest left before an answer.".into());
     if hosting {
-        let mut hosts = hub.hosts.lock().unwrap();
-        if hosts.get(&app.computer.id).is_some_and(|h| h.conn_id == conn_id) {
-            hosts.remove(&app.computer.id);
+        let removed = {
+            let mut hosts = hub.hosts.lock().unwrap();
+            let ours = hosts.get(&app.computer.id).is_some_and(|h| h.conn_id == conn_id);
+            ours && hosts.remove(&app.computer.id).is_some()
+        };
+        if removed {
             tracing::info!("{} ({}) stopped sharing", app.computer.name, app.user.email);
         }
+        hub.end_pending(|_, p| p.host_conn == conn_id, |p| format!("{} is not shared anymore.", p.host.name));
     }
-    Ok(())
+    result
 }
 
 /// The app at the other end of a rendezvous connection.
@@ -250,10 +337,11 @@ impl Peer<'_> {
 }
 
 /// The answer to a message, if it has one.
-fn handle_msg(
+async fn handle_msg(
+    st: &AppState,
     hub: &Arc<Hub>,
-    peer: &Peer,
-    tx: &mpsc::UnboundedSender<ServerMsg>,
+    peer: &Peer<'_>,
+    tx: &mpsc::UnboundedSender<Push>,
     hosting: &mut bool,
     sessions: &mut HashMap<u64, i64>,
     msg: AppMsg,
@@ -265,7 +353,7 @@ fn handle_msg(
         // from older hosts: one-time codes are not routed any more
         AppMsg::Codes { .. } => None,
         // `share`, from older hosts: guests without an account are not routed any more
-        AppMsg::Host { fingerprint, local, share: _ } => {
+        AppMsg::Host { fingerprint, local, share: _, confirm } => {
             let host = Host {
                 conn_id,
                 user_id: app.user.id,
@@ -274,6 +362,7 @@ fn handle_msg(
                 public,
                 fingerprint,
                 candidates: candidates(public, local),
+                confirm,
                 tx: tx.clone(),
                 conn: conn.clone(),
             };
@@ -288,14 +377,42 @@ fn handle_msg(
                 public,
             })
         }
+        AppMsg::Answer { session, accept } => {
+            if *hosting {
+                hub.answer(session, conn_id, accept);
+            }
+            None
+        }
         AppMsg::Open { computer_id, local } => {
             let guest = peer.side(candidates(public, local));
             let not_shared = "This computer is not shared right now.";
-            let hosts = hub.hosts.lock().unwrap();
-            let Some(host) = hosts.get(&computer_id).filter(|h| h.user_id == app.user.id) else {
+            let access = match db::access(&st.db, computer_id, app.user.id).await {
+                Ok(access) => access,
+                Err(e) => {
+                    tracing::error!("allow list of computer {computer_id}: {e:#}");
+                    return error("The server failed: try again.");
+                }
+            };
+            // the same answer as for a computer that is not shared: whether it exists is not told
+            let Some(access) = access else {
                 hub.journal.refused(app.user.id, guest, not_shared);
                 return error(not_shared);
             };
+            let hosts = hub.hosts.lock().unwrap();
+            let Some(host) = hosts.get(&computer_id) else {
+                hub.journal.refused(app.user.id, guest, not_shared);
+                return error(not_shared);
+            };
+            let ask = access == db::Access::Allowed;
+            if ask && !host.confirm {
+                let message = format!(
+                    "{} runs an older Kessl that cannot ask the person at its screen: only its owner can connect \
+                     until it is updated.",
+                    host.name
+                );
+                hub.journal.refused(app.user.id, guest, &message);
+                return error(&message);
+            }
             let session = hub.next_id();
             let token = auth::random_token();
             let incoming = ServerMsg::Incoming {
@@ -303,13 +420,8 @@ fn handle_msg(
                 token: token.clone(),
                 guest: app.computer.name.clone(),
                 candidates: guest.candidates.clone(),
+                account: ask.then(|| UserInfo { email: app.user.email.clone(), name: app.user.name.clone() }),
             };
-            if host.tx.send(incoming).is_err() {
-                hub.journal.refused(app.user.id, guest, not_shared);
-                return error(not_shared);
-            }
-            sessions.insert(session, computer_id);
-            tracing::info!("{} opens {} (session {session})", app.computer.name, host.name);
             let host_side = Side {
                 computer_id: Some(computer_id),
                 name: host.name.clone(),
@@ -317,14 +429,53 @@ fn handle_msg(
                 public: host.public,
                 candidates: host.candidates.clone(),
             };
-            hub.journal.opened(app.user.id, session, guest, host_side);
-            Some(ServerMsg::Route {
+            let route = ServerMsg::Route {
                 session,
                 token,
                 fingerprint: host.fingerprint.clone(),
                 host_name: host.name.clone(),
                 candidates: host.candidates.clone(),
-            })
+            };
+            if ask {
+                let mut pending = hub.pending.lock().unwrap();
+                // one question at a time from an account to a computer
+                if pending.values().any(|p| p.computer_id == computer_id && p.guest_user == app.user.id) {
+                    return error("Already waiting for an answer from this computer.");
+                }
+                if host.tx.send(Push::Msg(incoming)).is_err() {
+                    hub.journal.refused(app.user.id, guest, not_shared);
+                    return error(not_shared);
+                }
+                tracing::info!("{} ({}) asks to open {} (session {session})", app.computer.name, app.user.email, host.name);
+                pending.insert(
+                    session,
+                    Pending {
+                        computer_id,
+                        host_conn: host.conn_id,
+                        host_tx: host.tx.clone(),
+                        host: host_side,
+                        guest_conn: conn_id,
+                        guest_user: app.user.id,
+                        guest_tx: tx.clone(),
+                        guest: guest.clone(),
+                        route,
+                    },
+                );
+                let hub = hub.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(ANSWER_TIMEOUT).await;
+                    hub.end_pending(|s, _| s == session, |p| format!("Nobody at {} answered: the connection was refused.", p.host.name));
+                });
+                return None;
+            }
+            if host.tx.send(Push::Msg(incoming)).is_err() {
+                hub.journal.refused(app.user.id, guest, not_shared);
+                return error(not_shared);
+            }
+            sessions.insert(session, computer_id);
+            tracing::info!("{} opens {} (session {session})", app.computer.name, host.name);
+            hub.journal.opened(app.user.id, session, guest, host_side);
+            Some(route)
         }
         AppMsg::Relay { session } => {
             let Some(computer_id) = sessions.get(&session) else { return error("unknown session") };
@@ -343,7 +494,7 @@ fn handle_msg(
                     return refuse("The relay failed.");
                 }
             };
-            let _ = host.tx.send(ServerMsg::Relay { session, port: alloc.port, bind: alloc.host_token });
+            let _ = host.tx.send(Push::Msg(ServerMsg::Relay { session, port: alloc.port, bind: alloc.host_token }));
             tracing::info!("session {session} relayed on port {}", alloc.port);
             hub.journal.relay_requested(session, Ok(alloc.port));
             Some(ServerMsg::Relay { session, port: alloc.port, bind: alloc.guest_token })
