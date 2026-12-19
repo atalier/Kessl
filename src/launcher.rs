@@ -194,6 +194,8 @@ struct Launcher {
     /// What the host was last started with.
     started: Sharing,
     tab: Tab,
+    /// The warning shown before local hosting starts is open.
+    confirm_local: bool,
     copied: Option<Instant>,
     account: AccountUi,
     /// A link the app was opened with (clicked in a browser or a chat): connects at once.
@@ -202,7 +204,7 @@ struct Launcher {
     /// Start sharing at the first frame (started at sign-in).
     start_sharing: bool,
     update: Arc<Mutex<UpdateUi>>,
-    /// What the Restart Manager starts after an update: sharing (`background`) or not.
+    /// What the Restart Manager starts after an update: hosting or not.
     restart_as: Option<bool>,
 }
 
@@ -212,31 +214,42 @@ const TRAY_SHARE: u32 = 2;
 const TRAY_COPY: u32 = 3;
 const TRAY_QUIT: u32 = 4;
 
+/// How the launcher starts.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Start {
+    /// Its window shows.
+    Window,
+    /// In the notification area (at sign-in, after an update): hosting if "Host when Kessl
+    /// starts" is on, or if `host`.
+    Background { host: bool },
+}
+
 /// With a launcher already open in this session, hands it what this start is for (`open`: a
-/// link to connect to; `background`: share; else: show the window) and returns true: this
-/// process has nothing more to do. Called before logging starts, so that the open launcher's
-/// log is left alone.
-pub fn forward(open: Option<&str>, background: bool) -> bool {
-    let message = match (open, background) {
+/// link to connect to; else `start`) and returns true: this process has nothing more to do.
+/// Called before logging starts, so that the open launcher's log is left alone.
+pub fn forward(open: Option<&str>, start: Start) -> bool {
+    let message = match (open, start) {
         (Some(link), _) => format!("open {link}"),
-        (None, true) => "background".to_string(),
-        (None, false) => "show".to_string(),
+        (None, Start::Background { host: true }) => "host".to_string(),
+        (None, Start::Background { host: false }) => "background".to_string(),
+        (None, Start::Window) => "show".to_string(),
     };
     // isolated setups (tests: two launchers with their own settings) do not share the window
     std::env::var_os("KESSL_CONFIG_DIR").is_none() && kessl_ui::app::forward_to_running(&message)
 }
 
-/// The launcher window; `open`: a link to connect to at once; `background`: start in the
-/// notification area, sharing (at sign-in).
-pub fn run(open: Option<String>, background: bool) -> Result<()> {
+/// The launcher window; `open`: a link to connect to at once.
+pub fn run(open: Option<String>, start: Start) -> Result<()> {
     kessl_media::capture::set_dpi_awareness();
     crate::protocol::register();
+    let store = Store::load();
+    let background = start != Start::Window;
     let mut app = Launcher {
-        start_sharing: background,
+        start_sharing: start == Start::Background { host: true } || host_at_start(&store),
         update: Arc::default(),
         restart_as: None,
         open,
-        store: Store::load(),
+        store,
         link: String::new(),
         error: None,
         session: Arc::default(),
@@ -247,6 +260,7 @@ pub fn run(open: Option<String>, background: bool) -> Result<()> {
         sharing: Sharing::default(),
         started: Sharing::default(),
         tab: Tab::default(),
+        confirm_local: false,
         copied: None,
         account: AccountUi::default(),
         service: Arc::default(),
@@ -620,15 +634,17 @@ impl Launcher {
                 frame.show();
                 self.link = link.to_string();
                 self.connect(ctx, link);
-            } else if message == "background" {
-                // started at sign-in while open already: share, as asked
+            } else if message == "host" {
                 self.start_sharing = true;
+            } else if message == "background" {
+                // started at sign-in while open already: host, if asked to
+                self.start_sharing = host_at_start(&self.store);
             } else {
                 frame.show();
             }
         }
         if std::mem::take(&mut self.start_sharing) {
-            // at sign-in: the account's computers can connect (never the link: it is for now only)
+            // the account's computers can connect (never the link: it is for now only)
             self.sharing.remote = true;
         }
         self.host_failed();
@@ -675,9 +691,7 @@ impl Launcher {
         let mut items = vec![TrayItem::entry(TRAY_OPEN, "Open Kessl"), TrayItem::Separator];
         if !self.service_installed() {
             let remote = self.host.lock().unwrap().running.remote;
-            items.push(
-                TrayItem::entry(TRAY_SHARE, "Let my computers connect").checked(remote).enabled(self.store.account.is_some()),
-            );
+            items.push(TrayItem::entry(TRAY_SHARE, "Hosting").checked(remote).enabled(self.store.account.is_some()));
             if has_link {
                 items.push(TrayItem::entry(TRAY_COPY, "Copy the link to this computer"));
             }
@@ -881,21 +895,22 @@ impl Launcher {
             (h.running, h.ready, h.guests.clone(), h.server.clone(), h.error.clone())
         };
         let changing = self.sharing.remote != running.remote;
-        let mut on = self.sharing.remote;
-        if ui.add_enabled(!changing, egui::Checkbox::new(&mut on, "Let my computers connect to this one")).changed() {
-            self.sharing.remote = on;
-            self.apply_sharing(ctx);
-        }
-        let email = self.store.account.as_ref().map_or("", |a| a.email.as_str());
-        hint(ui, &format!("Your other computers signed in as {email} can then see and control this one, from anywhere."));
-        hint(ui, "Nobody else can.");
-        if changing {
-            ui.horizontal(|ui| {
+        let on = self.sharing.remote;
+        ui.horizontal(|ui| {
+            let text = if on { "Disable hosting" } else { "Enable hosting" };
+            let button = if on { egui::Button::new(RichText::new(text).strong()).min_size(Vec2::new(150.0, 32.0)) } else { primary_button(text).min_size(Vec2::new(150.0, 32.0)) };
+            if ui.add_enabled(!changing, button).clicked() {
+                self.sharing.remote = !on;
+                self.apply_sharing(ctx);
+            }
+            if changing {
                 ui.spinner();
-                ui.label(if on { "Starting…" } else { "Stopping…" });
-            });
-        } else if running.remote && ready {
-            ui.add_space(4.0);
+            } else if running.remote && ready {
+                ui.label(RichText::new("Hosting").color(style::OK));
+            }
+        });
+        hint(ui, "Allow connections to this computer, from your own computers only.");
+        if running.remote && ready && !changing {
             if let Some((ok, text)) = &server {
                 ui.label(RichText::new(text).size(12.0).color(if *ok { style::OK } else { style::DANGER }));
             }
@@ -903,6 +918,12 @@ impl Launcher {
         }
         if let Some(e) = error {
             ui.label(RichText::new(e).color(style::DANGER));
+        }
+        ui.add_space(8.0);
+        let mut at_start = host_at_start(&self.store);
+        if ui.checkbox(&mut at_start, "Host when Kessl starts").changed() {
+            self.store.host_at_start = Some(at_start);
+            self.save_settings();
         }
     }
 
@@ -941,33 +962,80 @@ impl Launcher {
             (h.running, h.ready, h.link.clone(), h.guests.clone(), h.error.clone())
         };
         let changing = self.sharing.link != running.link;
-        let mut on = self.sharing.link;
-        if ui.add_enabled(!changing, egui::Checkbox::new(&mut on, "Let people on this network connect with a link")).changed() {
-            self.sharing.link = on;
-            self.apply_sharing(ctx);
-        }
-        hint(ui, "Kessl makes a link to this computer.");
-        hint(ui, "Anyone who has the link can see and control it. Give it only to people you trust.");
-        hint(ui, "It works on this network only. Turn this off to stop the link: the next one will be new.");
-        if changing {
-            ui.horizontal(|ui| {
+        let on = self.sharing.link;
+        ui.horizontal(|ui| {
+            let text = if on { "Disable local hosting" } else { "Enable local hosting" };
+            let button = if on { egui::Button::new(RichText::new(text).strong()).min_size(Vec2::new(150.0, 32.0)) } else { primary_button(text).min_size(Vec2::new(150.0, 32.0)) };
+            if ui.add_enabled(!changing, button).clicked() {
+                if on {
+                    self.sharing.link = false;
+                    self.apply_sharing(ctx);
+                } else {
+                    self.confirm_local = true;
+                }
+            }
+            if changing {
                 ui.spinner();
-                ui.label(if on { "Starting…" } else { "Stopping…" });
-            });
-        } else if let (true, true, Some(link)) = (running.link, ready, &link) {
+            } else if running.link && ready {
+                ui.label(RichText::new("Hosting").color(style::OK));
+            }
+        });
+        hint(ui, "Anyone on this network with the link can connect. A new link each time.");
+        if let (true, true, false, Some(link)) = (running.link, ready, changing, &link) {
             ui.add_space(6.0);
+            let text = link.to_string();
             ui.horizontal(|ui| {
                 if ui.add(primary_button("Copy the link")).clicked() {
-                    kessl_ui::clipboard::set_text(&link.to_string());
+                    kessl_ui::clipboard::set_text(&text);
                     self.copied = Some(Instant::now());
                 }
-                ui.label(RichText::new(format!("{}:{}", link.host, link.port)).color(style::MUTED));
                 self.copied_ui(ui, ctx);
             });
+            ui.add(egui::Label::new(RichText::new(&text).monospace().size(11.0).color(style::MUTED)).wrap());
             guests_ui(ui, &guests);
         }
         if let Some(e) = error {
             ui.label(RichText::new(e).color(style::DANGER));
+        }
+        self.confirm_local_ui(ctx);
+    }
+
+    /// The warning before local hosting starts.
+    fn confirm_local_ui(&mut self, ctx: &egui::Context) {
+        if !self.confirm_local {
+            return;
+        }
+        let mut answer = None;
+        let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(egui::Margin::same(22));
+        let modal = egui::Modal::new(egui::Id::unique("confirm-local")).frame(frame).show(ctx, |ui| {
+            ui.set_max_width(400.0);
+            ui.label(RichText::new("Enable local hosting?").size(18.0).strong().color(Color32::WHITE));
+            ui.add_space(10.0);
+            ui.label("Anyone on your local network who has the link will be able to see and control this computer.");
+            ui.add_space(6.0);
+            ui.label("Give the link only to people you trust. Disable local hosting to stop it.");
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                let danger = egui::Button::new(RichText::new("Enable").strong().color(Color32::WHITE))
+                    .fill(style::DANGER)
+                    .min_size(Vec2::new(120.0, 34.0));
+                if ui.add(danger).clicked() {
+                    answer = Some(true);
+                }
+                if ui.add(egui::Button::new(RichText::new("Cancel").strong()).min_size(Vec2::new(120.0, 34.0))).clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if modal.should_close() {
+            answer.get_or_insert(false);
+        }
+        if let Some(yes) = answer {
+            self.confirm_local = false;
+            if yes {
+                self.sharing.link = true;
+                self.apply_sharing(ctx);
+            }
         }
     }
 
@@ -985,7 +1053,8 @@ impl Launcher {
         {
             self.error = Some(format!("{e:#}"));
         }
-        hint(ui, "It waits in the notification area, and lets your computers connect to this one.");
+        hint(ui, "Kessl opens in the notification area.");
+        hint(ui, "It hosts too if \"Host when Kessl starts\" is on (Remote access).");
         ui.add_space(6.0);
         self.service_setting_ui(ui, ctx);
         self.app_ui(ui);
@@ -1167,8 +1236,8 @@ impl Launcher {
     }
 
     fn options_ui(&mut self, ui: &mut egui::Ui) {
-        section(ui, "STREAM");
-        hint(ui, "How the computers you connect to are shown.");
+        section(ui, "CLIENT STREAM");
+        hint(ui, "When you connect to another computer.");
         ui.add_space(4.0);
         let before = self.store.settings.clone();
         let s = &mut self.store.settings;
@@ -1221,11 +1290,7 @@ impl Launcher {
         section(ui, "REPORTS");
         let mut on = self.store.reports;
         ui.checkbox(&mut on, "Send crash and connection reports");
-        ui.label(
-            RichText::new(format!("Helps fix Kessl. {REPORTS_CONTENT} Uncheck it to stop at once."))
-                .size(12.0)
-                .color(style::MUTED),
-        );
+        hint(ui, "Errors and connection quality go to Kessl's developers. Never what you see or type.");
         if on != self.store.reports {
             self.set_reports(on);
         }
@@ -1338,12 +1403,13 @@ impl Launcher {
             (s.state, s.changing, s.error.clone())
         };
         let mut on = changing.unwrap_or(state != service::State::NotInstalled);
-        let checkbox = egui::Checkbox::new(&mut on, "Let my computers in from Windows startup, sign-in screen included");
+        let checkbox = egui::Checkbox::new(&mut on, "Host from Windows startup (Kessl service)");
         if ui.add_enabled(changing.is_none() && self.store.account.is_some(), checkbox).changed() {
             self.set_service(ctx, on);
         }
-        hint(ui, "Installs the Kessl service (Windows asks for administrator rights).");
-        hint(ui, "Your computers can then reach this one even when nobody is signed in, and use UAC prompts and Ctrl+Alt+Del.");
+        hint(ui, "Your computers can connect even when nobody is signed in.");
+        hint(ui, "They can use the sign-in screen, UAC prompts and Ctrl+Alt+Del.");
+        hint(ui, "Needs administrator rights.");
         if self.store.account.is_none() && state == service::State::NotInstalled {
             hint(ui, "Sign in first, under Remote access.");
         }
@@ -1370,7 +1436,7 @@ impl Launcher {
             _ => "The Kessl service is installed, but stopped (Services, or kessl-cli service status).",
         };
         ui.label(RichText::new(text).color(if state == service::State::Running { style::OK } else { style::MUTED }));
-        hint(ui, "Files are exchanged as the user signed in at the screen. Change it under Settings.");
+        hint(ui, "It hosts this computer from Windows startup. Change it under Settings.");
         match &status {
             Some(Ok(s)) => {
                 if let Some((ok, text)) = &s.server {
@@ -1419,6 +1485,11 @@ impl Launcher {
             }
         }
     }
+}
+
+/// "Host when Kessl starts".
+fn host_at_start(store: &Store) -> bool {
+    store.host_at_start.unwrap_or_else(crate::protocol::autostart)
 }
 
 /// A short explanation under a setting.

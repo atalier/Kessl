@@ -148,10 +148,14 @@ enum Command {
         #[arg(long)]
         check: bool,
     },
-    /// The launcher in the notification area, sharing this computer: what Windows starts at
-    /// sign-in when the launcher's "Share this computer when I sign in" is on.
+    /// The launcher in the notification area: what Windows starts at sign-in when the launcher's
+    /// "Start Kessl when I sign in to Windows" is on. It hosts if "Host when Kessl starts" is on.
     #[command(hide = true)]
-    Background,
+    Background {
+        /// Host whatever the setting (started again after an update while hosting).
+        #[arg(long)]
+        host: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -237,13 +241,13 @@ fn main() -> Result<()> {
     if let (Some(arg), None) = (args.next(), args.next())
         && let Some(link) = arg.to_str().filter(|a| a.starts_with(protocol::PREFIX))
     {
-        if launcher::forward(Some(link), false) {
+        if launcher::forward(Some(link), launcher::Start::Window) {
             return Ok(());
         }
         init_logging(Some(log_file("launcher")));
         tracing::info!("Kessl {VERSION} (launcher, opening a link)");
         let _reports = report::init("launcher");
-        return launcher::run(Some(link.to_string()), false);
+        return launcher::run(Some(link.to_string()), launcher::Start::Window);
     }
     let awaited = console::awaited();
     let cli = Cli::try_parse().unwrap_or_else(|e| {
@@ -251,17 +255,17 @@ fn main() -> Result<()> {
         e.exit()
     });
     let launcher = match &cli.command {
-        None if !awaited => Some(false),
-        Some(Command::Background) => Some(true),
+        None if !awaited => Some(launcher::Start::Window),
+        Some(Command::Background { host }) => Some(launcher::Start::Background { host: *host }),
         _ => None,
     };
-    if let Some(background) = launcher
-        && launcher::forward(None, background)
+    if let Some(start) = launcher
+        && launcher::forward(None, start)
     {
         return Ok(());
     }
     let mode = match &cli.command {
-        None | Some(Command::Background) => "launcher",
+        None | Some(Command::Background { .. }) => "launcher",
         Some(Command::Host { .. }) => "host",
         Some(Command::Connect { .. }) => "connect",
         Some(Command::CrashTest { .. }) => "test",
@@ -288,10 +292,10 @@ fn main() -> Result<()> {
     tracing::info!("Kessl {VERSION} ({mode})");
     let _reports = report::init(mode);
     let Some(command) = cli.command else {
-        return launcher::run(None, false);
+        return launcher::run(None, launcher::Start::Window);
     };
     match command {
-        Command::Background => launcher::run(None, true),
+        Command::Background { host } => launcher::run(None, launcher::Start::Background { host }),
         Command::Update { check } => {
             let Some(available) = update::check()? else {
                 println!("Kessl {VERSION} is up to date.");

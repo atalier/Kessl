@@ -112,6 +112,9 @@ pub struct Store {
     pub quit_on_close: bool,
     /// The user was told, once, that a closed launcher stays in the notification area.
     pub tray_explained: bool,
+    /// Host (for the account's computers) as soon as the launcher starts. Missing (older
+    /// versions, where starting at sign-in meant hosting): as "start at sign-in" is.
+    pub host_at_start: Option<bool>,
 }
 
 const MAX_RECENT: usize = 20;

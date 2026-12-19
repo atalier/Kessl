@@ -56,18 +56,18 @@ Open **Kessl** from the Start menu.
 
 In the **Remote access** tab of each of your computers, click **Sign in** (with Kessl's server,
 `relay.kessl.app`, or your own) and approve the sign-in in your browser. On the computer to
-reach, tick **Let my computers connect to this one**. It then shows as online under **Your
-computers** on the others: click **Connect**, wherever you are. To reach a computer even when
-nobody is signed in to it, see **Startup** under **Settings**.
+reach, click **Enable hosting** (and tick **Host when Kessl starts** to keep it on). It then
+shows as online under **Your computers** on the others: click **Connect**, wherever you are. To
+reach a computer even when nobody is signed in to it, see **Startup** under **Settings**.
 
 ### A share link, on your own network
 
-Off by default. In the **Local network** tab, tick **Let people on this network connect with a
-link**, then **Copy the link** and send it. Whoever opens it connects: Kessl opens by itself
+Off by default. In the **Local network** tab, click **Enable local hosting** and confirm, then
+**Copy the link** and send it. Whoever opens it connects: Kessl opens by itself
 when the link is clicked. The link is like a password: anyone who has it can see and control
-your computer while the option is on. It points straight at your computer, so it works on its
-network (or through a port you open), never through a server. Turning the option off stops the
-link; the next one is new.
+your computer while local hosting is on. It points straight at your computer, so it works on
+its network (or through a port you open), never through a server. **Disable local hosting**
+stops the link; the next one is new.
 
 ### During a session
 

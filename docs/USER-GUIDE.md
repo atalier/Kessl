@@ -28,19 +28,18 @@ Everything Kessl does, for people who use it. To get started, see the
 
 Starting Kessl opens the **launcher** window, in three tabs:
 
-- **Remote access**: sign in to a server, connect to any of your computers, and **Let my
-  computers connect to this one**.
+- **Remote access**: sign in to a server, connect to any of your computers, **Enable hosting**
+  so that they can connect to this one, and **Host when Kessl starts**.
 - **Local network**: paste a `kessl://` link, the computers you connected to with one (their
-  links are stored encrypted for your Windows user), and **Let people on this network connect
-  with a link**.
-- **Settings**: the stream (the most bitrate, the frame rate, the codec, whether to lower the
+  links are stored encrypted for your Windows user), and **Enable local hosting**.
+- **Settings**: the client stream (the most bitrate, the frame rate, the codec, whether to lower the
   bitrate on a slow network, control or watch only, every display at once, fullscreen),
   startup, the notification area, and whether reports are sent.
 
 Closing the launcher keeps Kessl running in the **notification area** (this computer stays
 reachable, and open sessions stay open). Click its icon to show the window again, or
-right-click it to let your computers connect or not, copy this computer's link (when it is on),
-or **Quit Kessl**. Untick **Keep Kessl running in the notification area
+right-click it to turn **Hosting** on or off, copy this computer's link (when local hosting is
+on), or **Quit Kessl**. Untick **Keep Kessl running in the notification area
 when I close this window** to quit when the window closes.
 
 ## Ways to connect
@@ -54,7 +53,7 @@ link on your own network is something you turn on.
 **Sign in** shows a code and opens your browser on the server: sign in there (password or
 single sign-on), check that the code matches, and approve. The app never sees your password.
 Each computer signed in to the same account then lists the others under **Your computers**.
-Those where **Let my computers connect to this one** is ticked show as online: the others
+Those where hosting is enabled show as online: the others
 connect to them from anywhere, with no port to open on either side.
 
 You can sign a computer out from the server's web page at any time (a lost laptop, say), and
@@ -62,29 +61,30 @@ an administrator can too.
 
 ### Share link
 
-Off by default. In the **Local network** tab, tick **Let people on this network connect with a
-link** (or run `kessl-cli host --share-link`): **Copy the link** gives a link such as
+Off by default. In the **Local network** tab, click **Enable local hosting** and confirm (or run
+`kessl-cli host --share-link`). The full link shows under **Copy the link**, such as
 `kessl://192.168.1.20:9420/?k=…&fp=…`. It holds an access token and the host's certificate
 fingerprint: **anyone holding it can see and control the computer**, so treat it like a
 password. Clicking it (in a chat, an email) opens Kessl and connects.
 
 - The link points straight at the host, never through a server. It works on the local network;
   across the internet, the host's router must forward **UDP 9420** to it.
-- Turning the option off stops the link, and ends the sessions it let in. Turning it on again
-  makes a new link: links given before stay refused. The option is off each time Kessl starts.
+- **Disable local hosting** stops the link, and ends the sessions it let in. Enabling it again
+  makes a new link: links given before stay refused. Local hosting is off each time Kessl
+  starts.
 - From the command line, `kessl-cli host --new-token` revokes the links given so far.
 - Links through a server (`…&r=…&s=…`), and the web links to them, from versions before this
   one, are refused.
 
 ## Unattended access
 
-To reach a computer while nobody is in front of it, **Settings** has two options under
-**Startup**. Both let your computers in, never a link.
+To reach a computer while nobody is in front of it, use one of these. Both let your computers
+in, never a link.
 
 | Option | Starts | Reaches the sign-in screen, UAC prompts and admin windows |
 |---|---|---|
-| **Start Kessl when I sign in to Windows** | when you sign in | No: Kessl runs as you |
-| **Let my computers in from Windows startup, sign-in screen included** (the service) | when Windows starts | Yes, and Ctrl+Alt+Del |
+| **Start Kessl when I sign in to Windows** (Settings) with **Host when Kessl starts** (Remote access) | when you sign in | No: Kessl runs as you |
+| **Host from Windows startup (Kessl service)** (Settings) | when Windows starts | Yes, and Ctrl+Alt+Del |
 
 ### The Kessl service
 

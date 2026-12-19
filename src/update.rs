@@ -228,11 +228,11 @@ pub fn install_silent(msi: &Path) -> Result<()> {
 }
 
 /// Tells the Restart Manager how to start this launcher again after an update closed it
-/// (`background`: in the notification area, sharing).
-pub fn register_restart(background: bool) {
+/// (`hosting`: in the notification area, hosting).
+pub fn register_restart(hosting: bool) {
     use windows::Win32::System::Recovery::{REGISTER_APPLICATION_RESTART_FLAGS, RegisterApplicationRestart};
     use windows::core::HSTRING;
-    let args = HSTRING::from(if background { "background" } else { "" });
+    let args = HSTRING::from(if hosting { "background --host" } else { "" });
     // started again only after an update or a restart of Windows, never after a crash or hang
     let flags = REGISTER_APPLICATION_RESTART_FLAGS(1 | 2); // RESTART_NO_CRASH | RESTART_NO_HANG
     if let Err(e) = unsafe { RegisterApplicationRestart(&args, flags) } {
