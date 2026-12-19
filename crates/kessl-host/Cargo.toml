@@ -1,0 +1,47 @@
+[package]
+name = "kessl-host"
+description = "Kessl host: capture, encode, input injection, guest sessions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+kessl-proto = { path = "../kessl-proto" }
+kessl-net = { path = "../kessl-net" }
+kessl-media = { path = "../kessl-media" }
+anyhow.workspace = true
+bytes.workspace = true
+unsafe-libopus.workspace = true
+parking_lot.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+kynput.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# what the computer plays: the default output's monitor source (PulseAudio or PipeWire)
+libpulse-binding = "2.30"
+libpulse-simple-binding = "2.29"
+# guest keyboard and mouse on X11 (XTest)
+xcb = { version = "1.7", features = ["xtest"] }
+
+[target.'cfg(windows)'.dependencies]
+# the ViGEmBus check (kynput drives it; patched to Kyber's fork in the workspace)
+vigem-client = "0.1.2"
+
+[target.'cfg(windows)'.dependencies.windows]
+workspace = true
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Performance",
+    "Win32_System_Threading",
+]
+
+[dev-dependencies]
+tracing-subscriber.workspace = true

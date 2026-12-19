@@ -1,0 +1,17 @@
+[package]
+name = "kessl-client-core"
+description = "Kessl client core, on every platform: network session, stream statistics, quality reports"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+kessl-proto = { path = "../kessl-proto" }
+kessl-net = { path = "../kessl-net" }
+anyhow.workspace = true
+bytes.workspace = true
+crossbeam-channel.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+unsafe-libopus.workspace = true

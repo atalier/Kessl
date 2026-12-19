@@ -1,0 +1,79 @@
+# cargo-about: the third-party notices shipped with every release (the licenses of the Rust crates
+# compiled into the programs). The release workflow runs it; locally:
+#   cargo about generate --fail -o THIRD-PARTY-NOTICES.html about.hbs
+#
+# A dependency whose license is not listed here fails the build: check it is compatible with
+# the AGPL before adding it (see CONTRIBUTING.md).
+
+# the platforms Kessl ships for: the app, the server, the Android library
+targets = [
+    "x86_64-pc-windows-msvc",
+    "x86_64-unknown-linux-musl",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-linux-android",
+    "armv7-linux-androideabi",
+]
+# Kessl's own crates are not third party
+private = { ignore = true }
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+
+accepted = [
+    "0BSD",
+    "AGPL-3.0",
+    "AGPL-3.0-or-later",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "WTFPL",
+    "Zlib",
+]
+
+# The Kyber SDK (https://gitlab.com/kyber.stream) is dual-licensed AGPL-3.0-or-later or
+# commercial (its COPYING.md); its crates declare no license, so it is stated here, with the
+# license text at the root of each repository.
+[kycom.clarify]
+license = "AGPL-3.0-or-later"
+[[kycom.clarify.git]]
+path = "COPYING.AGPLv3"
+checksum = "0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0"
+
+[kymux-types.clarify]
+license = "AGPL-3.0-or-later"
+[[kymux-types.clarify.git]]
+path = "COPYING.AGPLv3"
+checksum = "0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0"
+
+[kymux-util.clarify]
+license = "AGPL-3.0-or-later"
+[[kymux-util.clarify.git]]
+path = "COPYING.AGPLv3"
+checksum = "0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0"
+
+[kynet.clarify]
+license = "AGPL-3.0-or-later"
+[[kynet.clarify.git]]
+path = "COPYING.AGPLv3"
+checksum = "0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0"
+
+[kynput.clarify]
+license = "AGPL-3.0-or-later"
+[[kynput.clarify.git]]
+path = "COPYING.AGPLv3"
+checksum = "0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0"
+
+[kyproto.clarify]
+license = "AGPL-3.0-or-later"
+[[kyproto.clarify.git]]
+path = "COPYING.AGPLv3"
+checksum = "0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0"

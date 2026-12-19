@@ -1,0 +1,106 @@
+<!--
+  The Kessl installer (MSI, per machine). Built by packaging/windows/build.ps1, or in
+  .github/workflows/release.yml:
+    wix build packaging/windows/kessl.wxs -arch x64 -ext WixToolset.UI.wixext
+      -ext WixToolset.Firewall.wixext -d Version=1.2.3 -d Bin=target/release -o kessl.msi
+
+  - %ProgramFiles%\Kessl: kessl.exe, kessl-cli.exe (on the PATH)
+  - Start menu shortcut; kessl:// links; a firewall rule, so sharing asks nothing
+  - Updates: a newer MSI replaces this one (MajorUpgrade). The Kessl service, if the user
+    installed it, is stopped while files change and started again after ("service start").
+    Running launchers are closed and started again by the Restart Manager (they register
+    for it).
+  - Uninstalling removes the Kessl service too ("service uninstall"), but not during an update.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:fw="http://wixtoolset.org/schemas/v4/wxs/firewall"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="Kessl"
+           Manufacturer="Atalier"
+           Version="$(Version)"
+           UpgradeCode="7f5ec56d-8fb3-40d3-8daa-914a4c892aa5"
+           Scope="perMachine"
+           Compressed="yes">
+    <SummaryInformation Description="Kessl, low-latency remote desktop" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Kessl is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="kessl.ico" SourceFile="$(Assets)\kessl.ico" />
+    <Property Id="ARPPRODUCTICON" Value="kessl.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://kessl.app" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/atalier/kessl/issues" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Kessl">
+        <Component Id="App" Bitness="always64">
+          <File Id="KesslExe" Source="$(Bin)\kessl.exe" KeyPath="yes">
+            <!-- the host listens on UDP (9420, and the ports hole punching opens) -->
+            <fw:FirewallException Id="KesslFirewall" Name="Kessl" Description="Kessl: guests reach this computer while it is shared"
+                                  Protocol="udp" Scope="any" Profile="all" IgnoreFailure="yes" />
+          </File>
+          <Environment Id="Path" Name="PATH" Value="[INSTALLFOLDER]" Part="last" Action="set" System="yes" />
+
+          <!-- kessl:// links open the launcher, which connects -->
+          <RegistryKey Root="HKLM" Key="Software\Classes\kessl">
+            <RegistryValue Value="URL:Kessl link" Type="string" />
+            <RegistryValue Name="URL Protocol" Value="" Type="string" />
+            <RegistryValue Key="DefaultIcon" Value="&quot;[#KesslExe]&quot;,0" Type="string" />
+            <RegistryValue Key="shell\open\command" Value="&quot;[#KesslExe]&quot; &quot;%1&quot;" Type="string" />
+          </RegistryKey>
+          <!-- the app knows it was installed by this MSI (updates come as an MSI) -->
+          <RegistryValue Root="HKLM" Key="Software\kessl" Name="InstallDir" Value="[INSTALLFOLDER]" Type="string" />
+
+          <!-- the service runs kessl.exe: stopped while it changes (it may not exist) -->
+          <ServiceControl Id="StopKesslService" Name="kessl" Stop="both" Wait="yes" />
+        </Component>
+        <Component Id="Cli" Bitness="always64">
+          <File Id="KesslCli" Source="$(Bin)\kessl-cli.exe" KeyPath="yes" />
+        </Component>
+        <!-- Kessl's license (AGPL), and those of the components compiled into it (cargo-about) -->
+        <Component Id="License" Bitness="always64">
+          <File Id="LicenseTxt" Source="$(License)" Name="LICENSE.txt" KeyPath="yes" />
+        </Component>
+        <Component Id="Notices" Bitness="always64">
+          <File Id="NoticesHtml" Source="$(Notices)" Name="THIRD-PARTY-NOTICES.html" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="StartMenu">
+        <Shortcut Id="StartMenuShortcut" Name="Kessl" Description="Low-latency remote desktop"
+                  Target="[#KesslExe]" WorkingDirectory="INSTALLFOLDER" Icon="kessl.ico" />
+        <RegistryValue Root="HKLM" Key="Software\kessl" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="Kessl">
+      <ComponentRef Id="App" />
+      <ComponentRef Id="Cli" />
+      <ComponentRef Id="License" />
+      <ComponentRef Id="Notices" />
+      <ComponentRef Id="StartMenu" />
+    </Feature>
+
+    <!-- as LocalSystem, after the files are in place / before they go -->
+    <CustomAction Id="StartKesslService" FileRef="KesslExe" ExeCommand="service start"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+    <CustomAction Id="RemoveKesslService" FileRef="KesslExe" ExeCommand="service uninstall"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="StartKesslService" After="StartServices" Condition="NOT REMOVE~=&quot;ALL&quot;" />
+      <Custom Action="RemoveKesslService" Before="RemoveFiles" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
+
+    <!-- a licence page, then "Start Kessl" on the last page -->
+    <ui:WixUI Id="WixUI_Minimal" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(sys.SOURCEFILEDIR)license.rtf" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Start Kessl" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <CustomAction Id="LaunchKessl" FileRef="KesslExe" ExeCommand="" Impersonate="yes" Return="asyncNoWait" />
+    <UI>
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="LaunchKessl"
+               Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT Installed" />
+    </UI>
+  </Package>
+</Wix>

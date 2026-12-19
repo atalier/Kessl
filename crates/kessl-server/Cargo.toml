@@ -1,0 +1,34 @@
+[package]
+name = "kessl-server"
+description = "Kessl server: accounts, web administration, rendezvous and relay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "kessl-server"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+argon2 = "0.5"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "form", "query", "json", "tracing"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+getrandom = "0.3"
+hex.workspace = true
+maud = { version = "0.27", features = ["axum"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+rcgen.workspace = true
+rustls.workspace = true
+kessl-proto = { path = "../kessl-proto" }
+serde_json = "1"
+socket2 = "0.6"
+openidconnect = { version = "4", default-features = false, features = ["reqwest", "rustls-tls"] }
+serde.workspace = true
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "migrate", "macros", "derive", "chrono", "json"] }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true

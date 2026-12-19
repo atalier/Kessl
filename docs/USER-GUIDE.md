@@ -1,0 +1,234 @@
+# Kessl user guide
+
+Everything Kessl does, for people who use it. To get started, see the
+[README](../README.md#get-started). For the command line, see the [CLI reference](CLI.md).
+
+- [Words used here](#words-used-here)
+- [The launcher](#the-launcher)
+- [Ways to connect](#ways-to-connect)
+- [Unattended access](#unattended-access)
+- [During a session](#during-a-session)
+- [Keyboard, mouse and gamepads](#keyboard-mouse-and-gamepads)
+- [Several guests](#several-guests)
+- [Files and recording](#files-and-recording)
+- [Quality and network](#quality-and-network)
+- [Updates](#updates)
+- [Privacy: crash and connection reports](#privacy-crash-and-connection-reports)
+- [Troubleshooting](#troubleshooting)
+
+## Words used here
+
+- **Host**: the computer being shared, the one you want to reach.
+- **Guest** (or client): the computer you use to reach it.
+- **Server**: the Kessl server that signs you in and connects your computers across the
+  internet. By default, Kessl's public server `relay.kessl.app`; you can
+  [run your own](../deploy/README.md).
+
+## The launcher
+
+Starting Kessl opens the **launcher** window:
+
+- **Connect**: paste a `kessl://` link or type a one-time code.
+- **Your computers**: sign in to a server, then connect to any of your computers.
+- **Recent**: the hosts you connected to before (their links are stored encrypted for your
+  Windows user).
+- **Options**: the most bitrate, the frame rate, the codec, whether to lower the bitrate on a
+  slow network, control or watch only, every display at once, fullscreen.
+- **Share this computer**: start sharing, copy the link, get a one-time code.
+- **App** and **Reports**: tray behaviour, and whether reports are sent.
+
+Closing the launcher keeps Kessl running in the **notification area** (sharing goes on, and
+open sessions stay open). Click its icon to show the window again, or right-click it to share,
+copy the share link, or **Quit Kessl**. Untick **Keep Kessl running in the notification area
+when I close this window** to quit when the window closes.
+
+## Ways to connect
+
+### Share link
+
+**Start sharing** gives a link such as `kessl://192.168.1.20:9420/?k=…&fp=…`. It holds an access
+token and the host's certificate fingerprint: **treat it like a password**. Clicking it (in a
+chat, an email, a web page) opens Kessl and connects.
+
+- Signed in to a server, the link goes through the server: it works from anywhere, with no
+  port to open on either side, and the guest needs no account.
+- Not signed in, the link points straight at the host. It works on the local network; across
+  the internet, the host's router must forward **UDP 9420** to it.
+- **Copy web link** gives an `https://` address instead: a page that opens the app, or offers to
+  download it. The link itself stays in the part of the address browsers never send to the
+  server.
+- To revoke every link shared so far, run `kessl-cli host --new-token`.
+
+### One-time code
+
+**One-time code** shows a code such as `7KQ2-M9XD-4T`, easy to read out over the phone. It is
+valid for 10 minutes and for a single connection. The guest types it in the **Connect** field.
+The code is checked by the host itself: the server routes it but cannot use it to reach the
+host. Codes need the host to be online through a server. (Not in the Android TV app yet.)
+
+### Your computers
+
+**Sign in** shows a code and opens your browser on the server: sign in there (password or
+single sign-on), check that the code matches, and approve. The app never sees your password.
+Each computer signed in to the same account then lists the others under **Your computers**.
+
+You can sign a computer out from the server's web page at any time (a lost laptop, say), and
+an administrator can too.
+
+## Unattended access
+
+To reach a computer while nobody is in front of it, the launcher has two options under
+**Share this computer**:
+
+| Option | Starts | Reaches the sign-in screen, UAC prompts and admin windows |
+|---|---|---|
+| **Share this computer when I sign in to Windows** | when you sign in | No: Kessl runs as you |
+| **Share from Windows startup, sign-in screen included (service)** | when Windows starts | Yes, and Ctrl+Alt+Del |
+
+### The Kessl service
+
+The service option (Windows asks for administrator rights), or `kessl-cli service install`,
+installs the **Kessl service**. It shares the computer from Windows startup, before anyone
+signs in, so guests can also use the sign-in screen, UAC prompts, elevated windows and
+Ctrl+Alt+Del.
+
+- It uses the host identity and the server account of the user who installs it: links shared
+  before keep working, and the computer stays the same one in the account.
+- When another user signs in, or someone signs out, the service follows the screen; guests
+  then reconnect. Signing in at the sign-in screen keeps the connection.
+- Files are exchanged as the user signed in at the screen, never as the system account. At the
+  sign-in screen, nobody is signed in yet, so files wait until someone does.
+- One-time codes come from the launcher (or `kessl-cli service code`), for the user at the
+  computer's screen.
+- `kessl-cli service status` shows whether it runs and who is connected;
+  `kessl-cli service uninstall` removes it.
+
+## During a session
+
+Each window shows one display of the host. The small button at the top of the window (drag it
+anywhere) opens the menu:
+
+| Entry | Shortcut |
+|---|---|
+| Displays: show another host display here, or open it in a new window | |
+| Video: the most bitrate, and what the network allows now | |
+| Fullscreen | Ctrl+Alt+Enter |
+| Immersive mode (see below) | Ctrl+Shift+I |
+| Metrics: fps, bitrate, latency (encode + network + decode) and graphs | |
+| Hide this button (the shortcut still opens the menu) | Ctrl+Shift+M |
+| Record this window / Stop recording | |
+| Send files… / Get files from the host… | |
+| Control: who has the keyboard and mouse (with several guests) | |
+| Send Ctrl+Alt+Del | Ctrl+Alt+End |
+| Release mouse & keyboard | Ctrl+Shift+Alt+Z |
+| Disconnect | Ctrl+Alt+` (the key under Esc) |
+
+These shortcuts never reach the host. Closing a window stops that display; closing the last
+one ends the session.
+
+**Several monitors.** The host follows its monitors while it shares: one plugged in later
+appears in **Displays**, one unplugged waits in its window until it comes back, and a new
+resolution or arrangement is picked up without reconnecting.
+
+**Sound.** The host sends what it plays (its default output device). A guest connected to its
+own computer does not play the sound again, to avoid an echo.
+
+## Keyboard, mouse and gamepads
+
+While a session window has focus, the keyboard and the mouse go to the host. The host's
+pointer is drawn locally, so pointing feels instant. When a program on the host hides the
+pointer (most games), Kessl locks the mouse in the window and sends raw movement.
+
+- **Ctrl+Shift+Alt+Z** gives the keyboard and mouse back to your computer; click the picture to
+  take control again.
+- System shortcuts (Windows key, Alt+Tab, Ctrl+Esc, Ctrl+Shift+Esc…) act on your own computer,
+  unless **immersive mode** (Ctrl+Shift+I) is on. Alt+F4 always goes to the host.
+- **Clipboard**: text and formatted text are shared both ways, transferred when you paste.
+- **Gamepads**: Xbox controllers and compatibles become virtual controllers on the host, with
+  vibration. The host needs the free **ViGEmBus** driver
+  ([download](https://github.com/nefarius/ViGEmBus/releases)). Each guest gets its own
+  controllers (up to 4).
+
+Without the [service](#the-kessl-service), Windows keeps a host's input out of UAC prompts and
+administrator windows, and ignores Ctrl+Alt+Del.
+
+## Several guests
+
+Several people can connect to the same host at once (teaching, pair work, couch co-op). One of
+them has the keyboard and mouse at a time. A guest takes over by clicking, typing or scrolling
+once the one in control has been still for 2 seconds; moving the mouse alone takes nothing, so
+watching never steals control. Everyone is told who has control. Gamepads are not shared this
+way: each guest keeps their own.
+
+## Files and recording
+
+**Files.** **Send files…** in the menu, or files dropped on the session window, go to the
+host's `Downloads\Kessl` folder. **Get files from the host…** opens a file picker on the host's
+screen; the chosen files come to your `Downloads\Kessl`. Files never replace an existing file
+(`name (2).ext`…). Folders are not sent: zip them first.
+
+**Recording.** **Record this window** saves what the window shows to
+`Videos\Kessl\<host> <date>.mp4`, exactly as the host sent it (no re-encoding, no extra load).
+A red **REC** mark shows while it records. Sound is not recorded.
+
+## Quality and network
+
+The host fits the video to the network of each guest: on congestion it lowers the bitrate,
+then raises it again, up to the most set in **Options** (20 Mbit/s by default). When the
+network cannot keep up, it skips frames rather than letting latency build up. The menu shows
+"X of Y Mbit/s". Untick **Lower the bitrate when the network is slow** to always send the most.
+
+The **Metrics** entry of the menu shows the frame rate, the bitrate and the latency, split
+into encoding, network and decoding.
+
+**Video encoders.** NVIDIA GPUs are used directly through NVENC (driver 471.41 or newer).
+Intel and AMD GPUs use their Windows (Media Foundation) hardware encoders.
+
+**Computers without a monitor, and virtual machines.** A GPU without a screen has nothing to
+capture. Give it a display: a virtual display driver (such as
+[Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver)) or an
+HDMI/DisplayPort dummy plug, and make it the main display. Without one, Kessl still captures
+the VM's emulated display, at a lower resolution.
+
+## Updates
+
+Kessl looks for a new version when it starts and twice a day. Installed with the `.msi`, the
+launcher shows **Update**: it downloads the new installer, checks it, and installs it (Windows
+asks for administrator rights). Kessl restarts and goes on sharing if it was. The service
+installs updates by itself, so a computer reached unattended stays up to date. Kessl run from
+the `.zip` only tells you a new version exists.
+
+## Privacy: crash and connection reports
+
+Reports are **off until you turn them on**. Kessl asks once, at its first start; change your
+mind at any time with **Send crash and connection reports** at the bottom of the launcher, or
+`kessl-cli reports on|off`.
+
+With reports on:
+
+- Crashes and errors go to Kessl's developers, with the last lines of the log (email addresses
+  removed), the version, the computer's name and the app's id. Nothing is sent while all goes
+  well.
+- When connecting through a server, the server learns how the connection went (direct,
+  relayed or failed, how long it took).
+- When a session ends, the server learns how it ran: round trip, latency, bitrate, frames shown
+  and lost. Nothing you see or type is ever sent.
+
+With reports off, the server only sees what it needs to connect your computers (their
+addresses, which computer is opened, relay use). After a crash, a crash dump stays on the
+computer (`%LOCALAPPDATA%\kessl\crashes`, the last 5): you can send it by hand.
+
+## Troubleshooting
+
+- **Logs.** The launcher writes to `%LOCALAPPDATA%\kessl\kessl.log`; a command started without a
+  terminal writes to `%LOCALAPPDATA%\kessl\kessl-<command>.log`. The service writes to
+  `%ProgramFiles%\Kessl\service\` (administrators only).
+- **Cannot connect with a link across the internet.** Sign in to a server on the host (then
+  nothing needs forwarding), or forward UDP 9420 to it.
+- **Windows Firewall.** Windows asks to allow Kessl the first time it shares; the installer and
+  the service add the rule themselves.
+- **Gamepads do nothing on the host.** Install ViGEmBus on the host.
+- **Testing on one computer.** With host and guest on the same machine, connect with
+  `kessl-cli connect --no-input`, or both sides fight over the mouse and the clipboard.
+- **Still stuck?** Open an issue on [GitHub](https://github.com/atalier/kessl/issues) with the
+  log.

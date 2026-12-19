@@ -1,0 +1,32 @@
+[package]
+name = "kessl-android"
+description = "Kessl for Android (TV and phone): JNI library around the client core, MediaCodec decoding"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+# libkessl.so, loaded by android/core (System.loadLibrary("kessl"))
+name = "kessl"
+crate-type = ["cdylib"]
+
+[dependencies]
+kessl-proto = { path = "../kessl-proto" }
+
+# Off Android only the portable parts build (and their tests run with `cargo test --workspace`).
+[target.'cfg(target_os = "android")'.dependencies]
+kessl-net = { path = "../kessl-net" }
+kessl-client-core = { path = "../kessl-client-core" }
+anyhow.workspace = true
+crossbeam-channel.workspace = true
+kynput.workspace = true
+serde.workspace = true
+serde_json = "1"
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+jni = "0.21"
+ndk = { version = "0.9", features = ["audio", "media", "api-level-28"] }
+paranoid-android = "0.2"
+qrcode = { version = "0.15", default-features = false, features = ["std"] }

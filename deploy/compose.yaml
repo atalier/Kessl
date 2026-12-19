@@ -1,0 +1,58 @@
+# kessl server + Postgres.  cp .env.example .env, edit it, then: docker compose up -d
+name: kessl
+
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: kessl
+      POSTGRES_DB: kessl
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U kessl -d kessl"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  server:
+    build:
+      context: ..
+      dockerfile: crates/kessl-server/Dockerfile
+      args:
+        # the commit the server shows: KESSL_COMMIT=$(git rev-parse HEAD) docker compose up -d --build
+        KESSL_COMMIT: ${KESSL_COMMIT:-}
+    image: kessl-server
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://kessl:${POSTGRES_PASSWORD}@db/kessl
+      KESSL_PUBLIC_URL: ${KESSL_PUBLIC_URL:-http://localhost:${KESSL_HTTP_PORT:-8080}}
+      KESSL_ADMIN_EMAIL: ${KESSL_ADMIN_EMAIL:-}
+      KESSL_ADMIN_PASSWORD: ${KESSL_ADMIN_PASSWORD:-}
+      KESSL_OIDC_ISSUER: ${KESSL_OIDC_ISSUER:-}
+      KESSL_OIDC_CLIENT_ID: ${KESSL_OIDC_CLIENT_ID:-}
+      KESSL_OIDC_CLIENT_SECRET: ${KESSL_OIDC_CLIENT_SECRET:-}
+      KESSL_OIDC_NAME: ${KESSL_OIDC_NAME:-}
+      KESSL_OIDC_AUTO_CREATE: ${KESSL_OIDC_AUTO_CREATE:-false}
+      KESSL_OIDC_ALLOWED_DOMAINS: ${KESSL_OIDC_ALLOWED_DOMAINS:-}
+      KESSL_OIDC_TRUST_EMAIL: ${KESSL_OIDC_TRUST_EMAIL:-false}
+      KESSL_RENDEZVOUS_HOST: ${KESSL_RENDEZVOUS_HOST:-}
+      KESSL_RELAY_PORTS: ${KESSL_RELAY_PORTS:-9422-9471}
+      RUST_LOG: ${RUST_LOG:-info,sqlx=warn}
+    # The app the home page offers: a release image holds it. Built from the sources, the
+    # image has none: put kessl-<version>-windows-x64.zip in ./downloads and uncomment.
+    #volumes:
+    #  - ./downloads:/usr/local/share/kessl/downloads:ro
+    ports:
+      - "${KESSL_HTTP_PORT:-8080}:8080/tcp"
+      # rendezvous and relay: the ports inside and outside must match (apps are told them)
+      - "9421:9421/udp"
+      - "${KESSL_RELAY_PORTS:-9422-9471}:${KESSL_RELAY_PORTS:-9422-9471}/udp"
+
+volumes:
+  db:

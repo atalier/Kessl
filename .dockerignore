@@ -1,0 +1,6 @@
+# Docker build context: the sources only (target/ holds gigabytes of build output)
+target
+.git
+**/*.bmp
+deploy/.env
+deploy/downloads

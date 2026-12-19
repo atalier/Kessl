@@ -1,0 +1,8 @@
+# Files read on Linux (containers) must keep LF line endings: sqlx checksums migrations,
+# and a CR would end up in .env values and shell commands.
+*.sql          text eol=lf
+*.sh           text eol=lf
+*.yaml         text eol=lf
+Dockerfile     text eol=lf
+.dockerignore  text eol=lf
+.env*          text eol=lf

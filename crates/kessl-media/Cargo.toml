@@ -1,0 +1,58 @@
+[package]
+name = "kessl-media"
+description = "Kessl native media: DXGI/D3D11/Media Foundation on Windows; X11, PipeWire portal and FFmpeg on Linux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+kessl-proto = { path = "../kessl-proto" }
+anyhow.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies.windows]
+workspace = true
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Media",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Ole",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+# X11: monitors (RandR), shared-memory screen reads
+xcb = { version = "1.7", features = ["randr", "shm"] }
+# Wayland: the screen-cast portal (D-Bus) and its PipeWire streams
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "screencast"] }
+pipewire = "0.10"
+tokio.workspace = true
+# encoders and decoders (VA-API, NVENC, x264/x265), colour conversion, MP4 recording
+ffmpeg-sys-next = { version = "9", default-features = false, features = ["avcodec", "avformat", "swscale"] }
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+tracing-subscriber.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies.windows]
+workspace = true
+features = ["Win32_System_Performance"]

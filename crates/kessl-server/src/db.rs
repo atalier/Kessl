@@ -1,0 +1,770 @@
+//! Postgres access (queries checked at run time: building needs no database).
+
+use anyhow::{Result, anyhow};
+use chrono::{DateTime, Utc};
+use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
+use std::time::Duration;
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct User {
+    pub id: i64,
+    pub email: String,
+    pub name: String,
+    pub password_hash: Option<String>,
+    pub oidc_subject: Option<String>,
+    pub is_admin: bool,
+    pub disabled: bool,
+    pub created_at: DateTime<Utc>,
+    pub last_login_at: Option<DateTime<Utc>>,
+}
+
+const USER: &str = "id, email, name, password_hash, oidc_subject, is_admin, disabled, created_at, last_login_at";
+
+/// Connects, waiting up to a minute for the database to come up (containers start together).
+pub async fn connect(url: &str) -> Result<PgPool> {
+    let mut last = None;
+    for attempt in 0..60 {
+        match PgPoolOptions::new().max_connections(8).acquire_timeout(Duration::from_secs(5)).connect(url).await {
+            Ok(pool) => return Ok(pool),
+            Err(e) => {
+                if attempt == 0 {
+                    tracing::info!("waiting for the database: {e}");
+                }
+                last = Some(e);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+    }
+    Err(anyhow!("cannot connect to the database: {}", last.map(|e| e.to_string()).unwrap_or_default()))
+}
+
+pub async fn migrate(pool: &PgPool) -> Result<()> {
+    sqlx::migrate!("./migrations").run(pool).await?;
+    Ok(())
+}
+
+/// Whether an insert failed on a unique constraint.
+pub fn is_duplicate(e: &sqlx::Error) -> bool {
+    matches!(e, sqlx::Error::Database(d) if d.is_unique_violation())
+}
+
+pub async fn user_count(pool: &PgPool) -> Result<i64> {
+    Ok(sqlx::query_scalar("SELECT count(*) FROM users").fetch_one(pool).await?)
+}
+
+pub async fn user_by_email(pool: &PgPool, email: &str) -> Result<Option<User>> {
+    Ok(sqlx::query_as(&format!("SELECT {USER} FROM users WHERE email = $1")).bind(email).fetch_optional(pool).await?)
+}
+
+pub async fn user_by_id(pool: &PgPool, id: i64) -> Result<Option<User>> {
+    Ok(sqlx::query_as(&format!("SELECT {USER} FROM users WHERE id = $1")).bind(id).fetch_optional(pool).await?)
+}
+
+pub async fn list_users(pool: &PgPool) -> Result<Vec<User>> {
+    Ok(sqlx::query_as(&format!("SELECT {USER} FROM users ORDER BY lower(name), email")).fetch_all(pool).await?)
+}
+
+pub async fn create_user(
+    pool: &PgPool,
+    email: &str,
+    name: &str,
+    password_hash: Option<&str>,
+    is_admin: bool,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("INSERT INTO users (email, name, password_hash, is_admin) VALUES ($1, $2, $3, $4) RETURNING id")
+        .bind(email)
+        .bind(name)
+        .bind(password_hash)
+        .bind(is_admin)
+        .fetch_one(pool)
+        .await
+}
+
+pub async fn user_by_subject(pool: &PgPool, subject: &str) -> Result<Option<User>> {
+    Ok(sqlx::query_as(&format!("SELECT {USER} FROM users WHERE oidc_subject = $1"))
+        .bind(subject)
+        .fetch_optional(pool)
+        .await?)
+}
+
+/// Links a single sign-on identity to an account that has none; false if it has one already.
+pub async fn link_subject(pool: &PgPool, id: i64, subject: &str) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query("UPDATE users SET oidc_subject = $2 WHERE id = $1 AND oidc_subject IS NULL")
+        .bind(id)
+        .bind(subject)
+        .execute(pool)
+        .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+pub async fn unlink_subject(pool: &PgPool, id: i64) -> Result<()> {
+    sqlx::query("UPDATE users SET oidc_subject = NULL WHERE id = $1").bind(id).execute(pool).await?;
+    Ok(())
+}
+
+/// An account that signs in with single sign-on only.
+pub async fn create_sso_user(pool: &PgPool, email: &str, name: &str, subject: &str) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("INSERT INTO users (email, name, oidc_subject) VALUES ($1, $2, $3) RETURNING id")
+        .bind(email)
+        .bind(name)
+        .bind(subject)
+        .fetch_one(pool)
+        .await
+}
+
+pub async fn update_user(pool: &PgPool, id: i64, name: &str, is_admin: bool, disabled: bool) -> Result<()> {
+    sqlx::query("UPDATE users SET name = $2, is_admin = $3, disabled = $4 WHERE id = $1")
+        .bind(id)
+        .bind(name)
+        .bind(is_admin)
+        .bind(disabled)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn set_password(pool: &PgPool, id: i64, hash: &str) -> Result<()> {
+    sqlx::query("UPDATE users SET password_hash = $2 WHERE id = $1").bind(id).bind(hash).execute(pool).await?;
+    Ok(())
+}
+
+pub async fn delete_user(pool: &PgPool, id: i64) -> Result<()> {
+    sqlx::query("DELETE FROM users WHERE id = $1").bind(id).execute(pool).await?;
+    Ok(())
+}
+
+pub async fn touch_login(pool: &PgPool, id: i64) -> Result<()> {
+    sqlx::query("UPDATE users SET last_login_at = now() WHERE id = $1").bind(id).execute(pool).await?;
+    Ok(())
+}
+
+pub async fn create_session(
+    pool: &PgPool,
+    token_hash: &[u8],
+    user_id: i64,
+    csrf: &str,
+    expires_at: DateTime<Utc>,
+) -> Result<()> {
+    sqlx::query("INSERT INTO web_sessions (token_hash, user_id, csrf, expires_at) VALUES ($1, $2, $3, $4)")
+        .bind(token_hash)
+        .bind(user_id)
+        .bind(csrf)
+        .bind(expires_at)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+#[derive(sqlx::FromRow)]
+pub struct SessionRow {
+    #[sqlx(flatten)]
+    pub user: User,
+    pub csrf: String,
+}
+
+/// The user of a live session.
+pub async fn session_user(pool: &PgPool, token_hash: &[u8]) -> Result<Option<SessionRow>> {
+    let columns = USER.split(", ").map(|c| format!("u.{c}")).collect::<Vec<_>>().join(", ");
+    Ok(sqlx::query_as(&format!(
+        "SELECT {columns}, s.csrf FROM web_sessions s JOIN users u ON u.id = s.user_id \
+         WHERE s.token_hash = $1 AND s.expires_at > now()"
+    ))
+    .bind(token_hash)
+    .fetch_optional(pool)
+    .await?)
+}
+
+pub async fn delete_session(pool: &PgPool, token_hash: &[u8]) -> Result<()> {
+    sqlx::query("DELETE FROM web_sessions WHERE token_hash = $1").bind(token_hash).execute(pool).await?;
+    Ok(())
+}
+
+/// Signs a user out of every browser (but `keep`).
+pub async fn delete_user_sessions(pool: &PgPool, user_id: i64, keep: Option<&[u8]>) -> Result<()> {
+    sqlx::query("DELETE FROM web_sessions WHERE user_id = $1 AND ($2::bytea IS NULL OR token_hash <> $2)")
+        .bind(user_id)
+        .bind(keep)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Days the connection statistics are kept.
+pub const ATTEMPTS_KEPT_DAYS: i32 = 90;
+/// Days session reports are kept.
+pub const SESSIONS_KEPT_DAYS: i32 = 90;
+
+pub async fn purge_expired(pool: &PgPool) -> Result<u64> {
+    let sessions = sqlx::query("DELETE FROM web_sessions WHERE expires_at <= now()").execute(pool).await?;
+    let logins = sqlx::query("DELETE FROM device_logins WHERE expires_at <= now()").execute(pool).await?;
+    let attempts = sqlx::query("DELETE FROM connection_attempts WHERE started_at < now() - make_interval(days => $1)")
+        .bind(ATTEMPTS_KEPT_DAYS)
+        .execute(pool)
+        .await?;
+    let reports = sqlx::query("DELETE FROM session_reports WHERE started_at < now() - make_interval(days => $1)")
+        .bind(SESSIONS_KEPT_DAYS)
+        .execute(pool)
+        .await?;
+    Ok(sessions.rows_affected() + logins.rows_affected() + attempts.rows_affected() + reports.rows_affected())
+}
+
+// --- computers (signed-in apps) ---
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct Computer {
+    pub id: i64,
+    pub user_id: i64,
+    pub name: String,
+    pub created_at: DateTime<Utc>,
+    pub last_seen_at: Option<DateTime<Utc>>,
+    /// Not a TV or phone app (those are guests only).
+    pub can_host: bool,
+}
+
+const COMPUTER: &str = "id, user_id, name, created_at, last_seen_at, can_host";
+
+pub async fn computers_of(pool: &PgPool, user_id: i64) -> Result<Vec<Computer>> {
+    Ok(sqlx::query_as(&format!("SELECT {COMPUTER} FROM computers WHERE user_id = $1 ORDER BY lower(name), id"))
+        .bind(user_id)
+        .fetch_all(pool)
+        .await?)
+}
+
+/// The computer of an app token, with its (enabled) user.
+pub async fn computer_by_token(pool: &PgPool, token_hash: &[u8]) -> Result<Option<(Computer, User)>> {
+    let Some(computer): Option<Computer> =
+        sqlx::query_as(&format!("SELECT {COMPUTER} FROM computers WHERE token_hash = $1"))
+            .bind(token_hash)
+            .fetch_optional(pool)
+            .await?
+    else {
+        return Ok(None);
+    };
+    Ok(user_by_id(pool, computer.user_id).await?.filter(|u| !u.disabled).map(|u| (computer, u)))
+}
+
+pub async fn touch_computer(pool: &PgPool, id: i64) -> Result<()> {
+    sqlx::query("UPDATE computers SET last_seen_at = now() WHERE id = $1").bind(id).execute(pool).await?;
+    Ok(())
+}
+
+/// Signs an app out (its token stops working). Only `user_id`'s own computers.
+pub async fn delete_computer(pool: &PgPool, id: i64, user_id: i64) -> Result<bool> {
+    let done = sqlx::query("DELETE FROM computers WHERE id = $1 AND user_id = $2").bind(id).bind(user_id).execute(pool).await?;
+    Ok(done.rows_affected() == 1)
+}
+
+// --- device authorization (app sign-in) ---
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct DeviceLogin {
+    pub user_code: String,
+    pub name: String,
+    pub approved_by: Option<i64>,
+}
+
+pub async fn pending_logins(pool: &PgPool) -> Result<i64> {
+    Ok(sqlx::query_scalar("SELECT count(*) FROM device_logins WHERE expires_at > now()").fetch_one(pool).await?)
+}
+
+pub async fn create_device_login(
+    pool: &PgPool,
+    device_code_hash: &[u8],
+    user_code: &str,
+    machine_id: &str,
+    name: &str,
+    can_host: bool,
+    expires_at: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO device_logins (device_code_hash, user_code, machine_id, name, expires_at, can_host) \
+         VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(device_code_hash)
+    .bind(user_code)
+    .bind(machine_id)
+    .bind(name)
+    .bind(expires_at)
+    .bind(can_host)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn device_login_by_code(pool: &PgPool, user_code: &str) -> Result<Option<DeviceLogin>> {
+    Ok(sqlx::query_as(
+        "SELECT user_code, name, approved_by FROM device_logins WHERE user_code = $1 AND expires_at > now()",
+    )
+    .bind(user_code)
+    .fetch_optional(pool)
+    .await?)
+}
+
+pub async fn device_login_by_device_code(pool: &PgPool, device_code_hash: &[u8]) -> Result<Option<DeviceLogin>> {
+    Ok(sqlx::query_as(
+        "SELECT user_code, name, approved_by FROM device_logins \
+         WHERE device_code_hash = $1 AND expires_at > now()",
+    )
+    .bind(device_code_hash)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// Approves a pending sign-in for `user_id`; false if it is gone or approved already.
+pub async fn approve_device_login(pool: &PgPool, user_code: &str, user_id: i64) -> Result<bool> {
+    let done = sqlx::query(
+        "UPDATE device_logins SET approved_by = $2 WHERE user_code = $1 AND expires_at > now() AND approved_by IS NULL",
+    )
+    .bind(user_code)
+    .bind(user_id)
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+pub async fn deny_device_login(pool: &PgPool, user_code: &str) -> Result<()> {
+    sqlx::query("DELETE FROM device_logins WHERE user_code = $1 AND approved_by IS NULL").bind(user_code).execute(pool).await?;
+    Ok(())
+}
+
+/// Completes an approved sign-in (once: the row is claimed atomically): creates or replaces
+/// the computer with the new token. Returns its id and user.
+pub async fn complete_device_login(pool: &PgPool, device_code_hash: &[u8], token_hash: &[u8]) -> Result<Option<(i64, User)>> {
+    let mut tx = pool.begin().await?;
+    let claimed: Option<(String, String, i64, bool)> = sqlx::query_as(
+        "DELETE FROM device_logins WHERE device_code_hash = $1 AND approved_by IS NOT NULL AND expires_at > now() \
+         RETURNING machine_id, name, approved_by, can_host",
+    )
+    .bind(device_code_hash)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((machine_id, name, user_id, can_host)) = claimed else { return Ok(None) };
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO computers (user_id, machine_id, name, token_hash, can_host) VALUES ($1, $2, $3, $4, $5) \
+         ON CONFLICT (user_id, machine_id) DO UPDATE SET name = $3, token_hash = $4, can_host = $5, created_at = now() \
+         RETURNING id",
+    )
+    .bind(user_id)
+    .bind(&machine_id)
+    .bind(&name)
+    .bind(token_hash)
+    .bind(can_host)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(user_by_id(pool, user_id).await?.filter(|u| !u.disabled).map(|u| (id, u)))
+}
+
+// --- connection attempts (statistics, see connections.rs) ---
+
+fn addrs(list: &[std::net::SocketAddr]) -> Vec<String> {
+    list.iter().map(ToString::to_string).collect()
+}
+
+/// A guest's request; `refused`: why the server did not send it to the host.
+pub async fn insert_attempt(
+    pool: &PgPool,
+    user_id: i64,
+    guest: &crate::connections::Side,
+    session: Option<u64>,
+    host: Option<&crate::connections::Side>,
+    refused: Option<&str>,
+) -> Result<i64> {
+    Ok(sqlx::query_scalar(
+        "INSERT INTO connection_attempts (session, user_id, guest_computer_id, host_computer_id, guest_name, host_name, \
+         guest_version, host_version, guest_public, host_public, guest_candidates, host_candidates, outcome, error) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING id",
+    )
+    .bind(session.map(|s| s as i64))
+    .bind(user_id)
+    .bind(guest.computer_id)
+    .bind(host.and_then(|h| h.computer_id))
+    .bind(&guest.name)
+    .bind(host.map(|h| h.name.as_str()))
+    .bind(guest.version.as_deref())
+    .bind(host.and_then(|h| h.version.as_deref()))
+    .bind(guest.public.to_string())
+    .bind(host.map(|h| h.public.to_string()))
+    .bind(addrs(&guest.candidates))
+    .bind(host.map(|h| addrs(&h.candidates)).unwrap_or_default())
+    .bind(refused.map(|_| "refused"))
+    .bind(refused)
+    .fetch_one(pool)
+    .await?)
+}
+
+pub async fn attempt_relay_requested(pool: &PgPool, id: i64, port: Option<u16>, error: Option<&str>) -> Result<()> {
+    sqlx::query("UPDATE connection_attempts SET relay_requested_at = now(), relay_port = $2, error = coalesce($3, error) WHERE id = $1")
+        .bind(id)
+        .bind(port.map(i32::from))
+        .bind(error)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn attempt_outcome(
+    pool: &PgPool,
+    id: i64,
+    outcome: &str,
+    ms: u64,
+    remote: Option<std::net::SocketAddr>,
+    error: Option<&str>,
+) -> Result<()> {
+    sqlx::query("UPDATE connection_attempts SET outcome = $2, connect_ms = $3, remote = $4, error = coalesce($5, error) WHERE id = $1")
+        .bind(id)
+        .bind(outcome)
+        .bind(ms.min(i64::MAX as u64) as i64)
+        .bind(remote.map(|r| r.to_string()))
+        .bind(error)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn attempt_relay_closed(pool: &PgPool, id: i64, host_bound: bool, guest_bound: bool, bytes: u64, seconds: f64) -> Result<()> {
+    sqlx::query(
+        "UPDATE connection_attempts SET relay_host_bound = $2, relay_guest_bound = $3, relay_bytes = $4, \
+         relay_seconds = $5, relay_closed_at = now() WHERE id = $1",
+    )
+    .bind(id)
+    .bind(host_bound)
+    .bind(guest_bound)
+    .bind(bytes.min(i64::MAX as u64) as i64)
+    .bind(seconds)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct Attempt {
+    pub session: Option<i64>,
+    pub started_at: DateTime<Utc>,
+    pub user_email: String,
+    pub guest_name: String,
+    pub host_name: Option<String>,
+    pub guest_version: Option<String>,
+    pub host_version: Option<String>,
+    pub guest_public: String,
+    pub host_public: Option<String>,
+    pub guest_candidates: Vec<String>,
+    pub host_candidates: Vec<String>,
+    pub outcome: Option<String>,
+    pub connect_ms: Option<i64>,
+    pub remote: Option<String>,
+    pub error: Option<String>,
+    pub relay_port: Option<i32>,
+    pub relay_host_bound: Option<bool>,
+    pub relay_guest_bound: Option<bool>,
+    pub relay_bytes: Option<i64>,
+    pub relay_seconds: Option<f64>,
+}
+
+/// The most recent attempts, newest first.
+pub async fn recent_attempts(pool: &PgPool, limit: i64) -> Result<Vec<Attempt>> {
+    Ok(sqlx::query_as(
+        "SELECT a.session, a.started_at, u.email AS user_email, a.guest_name, a.host_name, a.guest_version, \
+         a.host_version, a.guest_public, a.host_public, a.guest_candidates, a.host_candidates, a.outcome, a.connect_ms, \
+         a.remote, a.error, a.relay_port, a.relay_host_bound, a.relay_guest_bound, a.relay_bytes, a.relay_seconds \
+         FROM connection_attempts a JOIN users u ON u.id = a.user_id ORDER BY a.started_at DESC, a.id DESC LIMIT $1",
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Attempts of the last `days` by result: `path` is internet or local for direct connections.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct AttemptStats {
+    pub outcome: String,
+    pub path: Option<String>,
+    pub attempts: i64,
+    pub median_ms: Option<f64>,
+    pub p90_ms: Option<f64>,
+    pub relay_bytes: Option<i64>,
+}
+
+pub async fn attempt_stats(pool: &PgPool, days: i32) -> Result<Vec<AttemptStats>> {
+    Ok(sqlx::query_as(
+        "SELECT coalesce(outcome, 'unknown') AS outcome, \
+         CASE WHEN outcome = 'direct' AND remote = host_public THEN 'internet' \
+              WHEN outcome = 'direct' THEN 'local' END AS path, \
+         count(*) AS attempts, \
+         percentile_cont(0.5) WITHIN GROUP (ORDER BY connect_ms) AS median_ms, \
+         percentile_cont(0.9) WITHIN GROUP (ORDER BY connect_ms) AS p90_ms, \
+         sum(relay_bytes)::BIGINT AS relay_bytes \
+         FROM connection_attempts WHERE started_at > now() - make_interval(days => $1) \
+         GROUP BY 1, 2 ORDER BY 3 DESC",
+    )
+    .bind(days)
+    .fetch_all(pool)
+    .await?)
+}
+
+// --- session reports (quality, sent by the guest app when a session ends) ---
+
+/// Reports a computer sent in the last hour.
+pub async fn session_reports_last_hour(pool: &PgPool, computer_id: i64) -> Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT count(*) FROM session_reports WHERE guest_computer_id = $1 AND received_at > now() - interval '1 hour'",
+    )
+    .bind(computer_id)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// A guest app's report. The host is kept only if it is a computer of the same account.
+pub async fn insert_session_report(
+    pool: &PgPool,
+    guest: &Computer,
+    app_version: &str,
+    r: &kessl_proto::server::SessionReport,
+) -> Result<i64> {
+    let first = r.streams.first();
+    let started_at = DateTime::from_timestamp(r.started_at, 0).unwrap_or_else(Utc::now);
+    Ok(sqlx::query_scalar(
+        "INSERT INTO session_reports (started_at, seconds, user_id, guest_computer_id, host_computer_id, guest_name, \
+         host_name, app_version, session, relayed, bitrate_kbps, codec, width, height, mbps_p50, fps_p50, latency_p50, \
+         latency_p95, rtt_p50, rtt_p95, frames_lost, packets_lost, keyframe_requests, error, report) \
+         VALUES ($1, $2, $3, $4, (SELECT id FROM computers WHERE id = $5 AND user_id = $3), $6, $7, $8, $9, $10, $11, \
+         $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25) RETURNING id",
+    )
+    .bind(started_at)
+    .bind(r.seconds)
+    .bind(guest.user_id)
+    .bind(guest.id)
+    .bind(r.host_computer_id)
+    .bind(&guest.name)
+    .bind(r.host_name.trim())
+    .bind(app_version)
+    .bind(r.session.map(|s| s.min(i64::MAX as u64) as i64))
+    .bind(r.relayed)
+    .bind(r.bitrate_kbps.min(i32::MAX as u32) as i32)
+    .bind(first.map(|s| format!("{:?}", s.codec)))
+    .bind(first.map(|s| s.width.min(i32::MAX as u32) as i32))
+    .bind(first.map(|s| s.height.min(i32::MAX as u32) as i32))
+    .bind(first.map(|s| s.mbps.p50))
+    .bind(first.map(|s| s.shown_fps.p50))
+    .bind(first.map(|s| s.latency_ms.p50))
+    .bind(first.map(|s| s.latency_ms.p95))
+    .bind(r.rtt_ms.p50)
+    .bind(r.rtt_ms.p95)
+    .bind(r.streams.iter().map(|s| s.frames_lost).sum::<u64>().min(i64::MAX as u64) as i64)
+    .bind(r.packets_lost.min(i64::MAX as u64) as i64)
+    .bind(r.streams.iter().map(|s| s.keyframe_requests).sum::<u64>().min(i64::MAX as u64) as i64)
+    .bind(r.error.as_deref())
+    .bind(sqlx::types::Json(r))
+    .fetch_one(pool)
+    .await?)
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct SessionReportRow {
+    pub id: i64,
+    pub started_at: DateTime<Utc>,
+    pub seconds: f64,
+    pub user_email: String,
+    pub guest_computer_id: Option<i64>,
+    pub guest_name: String,
+    pub host_name: String,
+    pub app_version: String,
+    pub session: Option<i64>,
+    pub relayed: bool,
+    pub bitrate_kbps: i32,
+    pub codec: Option<String>,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub mbps_p50: Option<f32>,
+    pub fps_p50: Option<f32>,
+    pub latency_p50: Option<f32>,
+    pub latency_p95: Option<f32>,
+    pub rtt_p50: f32,
+    pub rtt_p95: f32,
+    pub frames_lost: i64,
+    pub packets_lost: i64,
+    pub keyframe_requests: i64,
+    pub error: Option<String>,
+}
+
+const REPORT_ROW: &str = "r.id, r.started_at, r.seconds, u.email AS user_email, r.guest_computer_id, r.guest_name, \
+    r.host_name, r.app_version, r.session, r.relayed, r.bitrate_kbps, r.codec, r.width, r.height, r.mbps_p50, \
+    r.fps_p50, r.latency_p50, r.latency_p95, r.rtt_p50, r.rtt_p95, r.frames_lost, r.packets_lost, \
+    r.keyframe_requests, r.error";
+
+/// The most recent sessions, newest first.
+pub async fn recent_sessions(pool: &PgPool, limit: i64) -> Result<Vec<SessionReportRow>> {
+    Ok(sqlx::query_as(&format!(
+        "SELECT {REPORT_ROW} FROM session_reports r JOIN users u ON u.id = r.user_id \
+         ORDER BY r.started_at DESC, r.id DESC LIMIT $1"
+    ))
+    .bind(limit)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// A session and its whole report.
+pub async fn session_report(pool: &PgPool, id: i64) -> Result<Option<(SessionReportRow, kessl_proto::server::SessionReport)>> {
+    #[derive(sqlx::FromRow)]
+    struct Full {
+        #[sqlx(flatten)]
+        row: SessionReportRow,
+        report: sqlx::types::Json<kessl_proto::server::SessionReport>,
+    }
+    let full: Option<Full> = sqlx::query_as(&format!(
+        "SELECT {REPORT_ROW}, r.report FROM session_reports r JOIN users u ON u.id = r.user_id WHERE r.id = $1"
+    ))
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(full.map(|f| (f.row, f.report.0)))
+}
+
+/// The connection attempt that opened a session (through the server).
+pub async fn attempt_of_session(pool: &PgPool, s: &SessionReportRow) -> Result<Option<Attempt>> {
+    let (Some(session), Some(guest)) = (s.session, s.guest_computer_id) else { return Ok(None) };
+    Ok(sqlx::query_as(
+        "SELECT a.session, a.started_at, u.email AS user_email, a.guest_name, a.host_name, a.guest_version, \
+         a.host_version, a.guest_public, a.host_public, a.guest_candidates, a.host_candidates, a.outcome, a.connect_ms, \
+         a.remote, a.error, a.relay_port, a.relay_host_bound, a.relay_guest_bound, a.relay_bytes, a.relay_seconds \
+         FROM connection_attempts a JOIN users u ON u.id = a.user_id \
+         WHERE a.session = $1 AND a.guest_computer_id = $2 \
+         AND a.started_at BETWEEN $3 - interval '10 minutes' AND $3 + interval '1 minute' \
+         ORDER BY a.started_at DESC LIMIT 1",
+    )
+    .bind(session)
+    .bind(guest)
+    .bind(s.started_at)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// Sessions of the last `days`, direct or relayed: medians over the sessions of their medians.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct SessionStats {
+    pub relayed: bool,
+    pub sessions: i64,
+    pub hours: f64,
+    pub rtt_p50: Option<f64>,
+    pub latency_p50: Option<f64>,
+    pub latency_p95: Option<f64>,
+    pub mbps_p50: Option<f64>,
+    pub fps_p50: Option<f64>,
+    /// Sessions that lost frames.
+    pub lossy: i64,
+    pub frames_lost_per_hour: Option<f64>,
+    pub errors: i64,
+}
+
+pub async fn session_stats(pool: &PgPool, days: i32) -> Result<Vec<SessionStats>> {
+    Ok(sqlx::query_as(
+        "SELECT relayed, count(*) AS sessions, sum(seconds) / 3600 AS hours, \
+         percentile_cont(0.5) WITHIN GROUP (ORDER BY rtt_p50) AS rtt_p50, \
+         percentile_cont(0.5) WITHIN GROUP (ORDER BY latency_p50) AS latency_p50, \
+         percentile_cont(0.5) WITHIN GROUP (ORDER BY latency_p95) AS latency_p95, \
+         percentile_cont(0.5) WITHIN GROUP (ORDER BY mbps_p50) AS mbps_p50, \
+         percentile_cont(0.5) WITHIN GROUP (ORDER BY fps_p50) AS fps_p50, \
+         count(*) FILTER (WHERE frames_lost > 0) AS lossy, \
+         sum(frames_lost) / nullif(sum(seconds) / 3600, 0) AS frames_lost_per_hour, \
+         count(*) FILTER (WHERE error IS NOT NULL) AS errors \
+         FROM session_reports WHERE started_at > now() - make_interval(days => $1) \
+         GROUP BY relayed ORDER BY relayed",
+    )
+    .bind(days)
+    .fetch_all(pool)
+    .await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kessl_proto::media::VideoCodec;
+    use kessl_proto::server::{QualityPoint, SessionReport, StreamQuality, Summary};
+
+    /// Against a database (migrated; the test's rows removed):
+    /// `DATABASE_URL=postgres://… cargo test -p kessl-server -- --ignored`
+    #[tokio::test]
+    #[ignore = "needs DATABASE_URL"]
+    async fn session_reports() {
+        let db = connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL")).await.unwrap();
+        migrate(&db).await.unwrap();
+        let email = format!("reports-{}@test.invalid", crate::auth::random_token()[..8].to_lowercase());
+        let user = create_user(&db, &email, "Reports test", None, false).await.unwrap();
+        let other = create_user(&db, &format!("other-{email}"), "Other", None, false).await.unwrap();
+        let mut ids = Vec::new();
+        for (owner, name) in [(user, "GUEST"), (user, "HOST"), (other, "FOREIGN")] {
+            let id: i64 = sqlx::query_scalar(
+                "INSERT INTO computers (user_id, machine_id, name, token_hash) VALUES ($1, $2, $2, $3) RETURNING id",
+            )
+            .bind(owner)
+            .bind(name)
+            .bind(crate::auth::random_token().into_bytes())
+            .fetch_one(&db)
+            .await
+            .unwrap();
+            ids.push(id);
+        }
+        let guest = computers_of(&db, user).await.unwrap().into_iter().find(|c| c.id == ids[0]).unwrap();
+        let summary = |p50: f32, p95: f32| Summary { mean: p50, p50, p95, max: p95 };
+        let report = |host: i64, relayed: bool, lost: u64, error: Option<&str>| SessionReport {
+            app: "0.9.0".into(),
+            session: Some(41),
+            host_computer_id: Some(host),
+            host_name: "HOST".into(),
+            started_at: Utc::now().timestamp() - 600,
+            seconds: 540.0,
+            relayed,
+            bitrate_kbps: 20_000,
+            max_fps: 60,
+            error: error.map(Into::into),
+            rtt_ms: summary(12.0, 30.0),
+            packets_lost: 25,
+            streams: vec![StreamQuality {
+                display_id: 0,
+                codec: VideoCodec::H264,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                seconds: 540.0,
+                mbps: summary(18.5, 24.0),
+                shown_fps: summary(58.0, 60.0),
+                encode_ms: summary(4.0, 7.0),
+                decode_ms: summary(2.0, 3.0),
+                latency_ms: summary(12.0, 25.0),
+                frames: 31_000,
+                frames_lost: lost,
+                keyframe_requests: lost,
+            }],
+            timeline: vec![QualityPoint { t: 0, mbps: 18.0, fps: 58.0, rtt_ms: 12.0, latency_ms: 12.0, frames_lost: 0, packets_lost: 2 }],
+            step: 10,
+        };
+        let direct = insert_session_report(&db, &guest, "0.9.0", &report(ids[1], false, 0, None)).await.unwrap();
+        // a host of another account is not kept
+        let relayed = insert_session_report(&db, &guest, "0.9.0", &report(ids[2], true, 3, Some("connection lost"))).await.unwrap();
+        assert_eq!(session_reports_last_hour(&db, guest.id).await.unwrap(), 2);
+
+        let (row, back) = session_report(&db, direct).await.unwrap().unwrap();
+        assert_eq!(back, report(ids[1], false, 0, None));
+        assert_eq!((row.codec.as_deref(), row.width, row.mbps_p50), (Some("H264"), Some(1920), Some(18.5)));
+        assert_eq!((row.rtt_p50, row.latency_p95, row.packets_lost), (12.0, Some(25.0), 25));
+        let host: Option<i64> = sqlx::query_scalar("SELECT host_computer_id FROM session_reports WHERE id = $1")
+            .bind(relayed)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(host, None);
+        let mine: Vec<_> = recent_sessions(&db, 1000).await.unwrap().into_iter().filter(|r| r.user_email == email).collect();
+        assert_eq!(mine.len(), 2);
+        assert_eq!(mine.iter().find(|r| r.id == relayed).unwrap().error.as_deref(), Some("connection lost"));
+
+        let stats = session_stats(&db, 1).await.unwrap();
+        let relayed_stats = stats.iter().find(|s| s.relayed).unwrap();
+        assert!(relayed_stats.sessions >= 1 && relayed_stats.lossy >= 1 && relayed_stats.errors >= 1);
+        assert!(stats.iter().any(|s| !s.relayed && s.latency_p50.is_some()));
+
+        delete_user(&db, user).await.unwrap();
+        delete_user(&db, other).await.unwrap();
+        assert!(session_report(&db, direct).await.unwrap().is_none(), "deleted with the account");
+    }
+}

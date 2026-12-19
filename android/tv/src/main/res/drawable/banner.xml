@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- launcher banner (320x180): the icon on the left, "RX" drawn on the right -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp" android:height="180dp"
+    android:viewportWidth="320" android:viewportHeight="180">
+    <path android:fillColor="#FF101318" android:pathData="M0,0h320v180h-320z" />
+    <path android:fillColor="#FF4F8CFF"
+        android:pathData="M40,50h96a6,6 0,0 1,6 6v56a6,6 0,0 1,-6 6h-96a6,6 0,0 1,-6 -6v-56a6,6 0,0 1,6 -6zM46,62v44h84v-44zM74,124h28v8h-28z" />
+    <path android:fillColor="#FFFFFFFF" android:pathData="M76,70l28,14l-28,14z" />
+    <!-- R -->
+    <path android:fillColor="#FFFFFFFF"
+        android:pathData="M170,58h28a18,18 0,0 1,0 36h-2l22,30h-14l-21,-30h-1v30h-12zM182,70v12h15a6,6 0,0 0,0 -12z" />
+    <!-- X -->
+    <path android:fillColor="#FFFFFFFF"
+        android:pathData="M226,58h14l13,21l13,-21h14l-20,33l21,33h-14l-14,-22l-14,22h-14l21,-33z" />
+</vector>

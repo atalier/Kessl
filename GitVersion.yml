@@ -1,0 +1,10 @@
+# Release versions, computed by GitVersion 7 in .github/workflows/release.yml.
+# Each push to main releases the last v<x.y.z> tag + 1 patch, whatever the number of commits.
+# A commit message containing "+semver: minor" (or feature) or "+semver: major" (or breaking)
+# bumps more. To release nothing for a push, put [skip ci] in its last commit message:
+# "+semver: none" still bumps the patch, and "=semver: none" stops every bump until a
+# "+semver: patch" commit.
+workflow: GitHubFlow/v1
+calculation:
+  # the first release, before any tag exists
+  next-version: 0.2.0

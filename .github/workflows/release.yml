@@ -1,0 +1,445 @@
+# Every push to main is built, tested and published as a GitHub release:
+#   kessl-<version>-windows-x64.msi           the installer (packaging/windows): what users get, and
+#                                               what the app's updates install
+#   kessl-<version>-windows-x64.zip           the app (kessl.exe; kessl-cli.exe, to run it
+#                                               from a terminal; and kessl.pdb: its symbols, for
+#                                               the function names and lines of crash reports)
+#   kessl-server-<version>-linux-x64.tar.gz   the server (static binary, as in the image)
+#   kessl-tv-<version>.apk                    the Android TV app (32- and 64-bit ARM)
+#   THIRD-PARTY-NOTICES.html                  the licenses of the crates compiled into the programs
+#                                               (cargo-about: about.toml); also inside each package,
+#                                               with Kessl's LICENSE
+#   latest.json                               the update manifest: the version, and the installer's
+#                                               URL and SHA-256 (src/update.rs reads it from the latest
+#                                               release)
+#   SHA256SUMS.txt
+# and the server image ghcr.io/atalier/kessl:<version> and :latest, which also holds the app
+# (without its symbols) for its home page to offer.
+#
+# Version: GitVersion (GitVersion.yml), from the tags and commit messages: the last tag + 1
+# patch, or more with "+semver: minor" / "+semver: major" in a commit message. It is written
+# into Cargo.toml before building, so `kessl --version` matches. A push whose last commit
+# says [skip ci] runs nothing; its changes go out with the next release.
+#
+# Crash reports: the app sends them to the DSN in the repository variable KESSL_SENTRY_DSN
+# (Settings > Secrets and variables > Actions > Variables), built in. Without it, the app sends
+# none (a warning says so on the run).
+#
+# Windows signing (Azure Artifact Signing): kessl.exe, kessl-cli.exe and the MSI are signed when
+# the repository variables AZURE_SIGNING_ENDPOINT (the account's regional URI, e.g.
+# https://weu.codesigning.azure.net/), AZURE_SIGNING_ACCOUNT and AZURE_SIGNING_PROFILE (the
+# certificate profile) are set, with the secrets AZURE_TENANT_ID, AZURE_CLIENT_ID and
+# AZURE_CLIENT_SECRET of an app registration holding the "Artifact Signing Certificate Profile
+# Signer" role on the profile. Without them, the release is unsigned (a warning says so):
+# SmartScreen warns users, and the app's updates rely on the SHA-256 alone.
+#
+# The MSI is built with WiX 7, whose Open Source Maintenance Fee EULA the project accepted.
+#
+# Android signing: the APK is signed with the release key in the repository secrets
+# ANDROID_KEYSTORE (the .jks file, base64), ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS and
+# ANDROID_KEY_PASSWORD. Android installs an update only when it is signed with the same key as
+# the installed app: keep that key. Without the secrets, the APK is signed with a throwaway
+# debug key (a warning says so), and installing it over a previous release needs an uninstall.
+name: Release
+
+on:
+  push:
+    branches: [main]
+    # documentation alone does not change the binaries
+    paths-ignore: ["**.md", "docs/**"]
+  workflow_dispatch:
+
+# One run at a time: each release is numbered after the previous one.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  IMAGE: ghcr.io/atalier/kessl
+
+jobs:
+  version:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    env:
+      GITVERSION_TELEMETRY_OPTOUT: "1"
+    outputs:
+      version: ${{ steps.gitversion.outputs.majorMinorPatch }}
+      new: ${{ steps.tag.outputs.new }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # GitVersion reads the whole history and the tags
+      - uses: gittools/actions/gitversion/setup@v5.0.0
+        with:
+          versionSpec: "7.0.x"
+      - id: gitversion
+        uses: gittools/actions/gitversion/execute@v5.0.0
+      # Same version as an existing tag: a re-run of a released commit, or a "=semver: none"
+      # commit since that tag (it stops bumps until a "+semver: patch" commit).
+      - id: tag
+        name: Check the version is new
+        env:
+          VERSION: ${{ steps.gitversion.outputs.majorMinorPatch }}
+        run: |
+          if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
+            echo "new=false" >> "$GITHUB_OUTPUT"
+            echo "### v$VERSION already exists: nothing new to release" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+            echo "### Releasing v$VERSION" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  # The licenses of the third-party crates compiled into the programs (about.toml, about.hbs):
+  # shipped in the MSI, the zip, the server archive and image, and the APK, and attached to the
+  # release. Fails on a crate whose license about.toml does not accept.
+  notices:
+    name: Third-party notices
+    needs: version
+    if: needs.version.outputs.new == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+      - name: Generate
+        run: |
+          mkdir dist
+          cargo about generate --locked --fail -o dist/THIRD-PARTY-NOTICES.html about.hbs
+      - uses: actions/upload-artifact@v7
+        with:
+          name: notices
+          path: dist/THIRD-PARTY-NOTICES.html
+          if-no-files-found: error
+
+  windows:
+    name: Windows app
+    needs: [version, notices]
+    if: needs.version.outputs.new == 'true'
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Set the version
+        run: |
+          sed -i -E "s/^version = \"[^\"]*\"/version = \"$VERSION\"/" Cargo.toml
+          grep -q "^version = \"$VERSION\"" Cargo.toml
+          cargo update --workspace
+      - name: Test
+        run: cargo test --workspace --locked
+      - name: Build
+        env:
+          KESSL_SENTRY_DSN: ${{ vars.KESSL_SENTRY_DSN }}
+        run: |
+          if [ -z "$KESSL_SENTRY_DSN" ]; then
+            echo "::warning::KESSL_SENTRY_DSN is not set: this release sends no crash reports"
+          fi
+          cargo build --release --locked -p kessl
+      - id: signing
+        name: Check the signing settings
+        env:
+          ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          PROFILE: ${{ vars.AZURE_SIGNING_PROFILE }}
+        run: |
+          if [ -n "$ENDPOINT" ] && [ -n "$ACCOUNT" ] && [ -n "$PROFILE" ]; then
+            echo "sign=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "sign=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::AZURE_SIGNING_* are not set: this release is not signed"
+          fi
+      - name: Sign the programs
+        if: steps.signing.outputs.sign == 'true'
+        uses: azure/artifact-signing-action@v2
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          # kessl.exe and kessl-cli.exe (not recursive: build scripts stay out)
+          files-folder: ${{ github.workspace }}\target\release
+          files-folder-filter: exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - name: Install WiX
+        run: |
+          dotnet tool install --global wix --version 7.0.1
+          wix eula accept wix7
+      - uses: actions/download-artifact@v8
+        with:
+          name: notices
+          path: legal
+      - name: Package
+        shell: pwsh
+        run: |
+          ./packaging/windows/build.ps1 -Version $env:VERSION -Notices legal/THIRD-PARTY-NOTICES.html `
+            -Out "dist/kessl-$env:VERSION-windows-x64.msi"
+          Copy-Item LICENSE legal/LICENSE.txt
+          7z a -tzip "dist/kessl-$env:VERSION-windows-x64.zip" ./target/release/kessl.exe `
+            ./target/release/kessl-cli.exe ./target/release/kessl.pdb `
+            ./legal/LICENSE.txt ./legal/THIRD-PARTY-NOTICES.html
+          if ($LASTEXITCODE) { throw '7z failed' }
+      - name: Sign the installer
+        if: steps.signing.outputs.sign == 'true'
+        uses: azure/artifact-signing-action@v2
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files-folder: ${{ github.workspace }}\dist
+          files-folder-filter: msi
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: dist/*
+          if-no-files-found: error
+
+  server:
+    name: Linux server
+    needs: [version, notices]
+    if: needs.version.outputs.new == 'true'
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      # stripped, without debug info, like crates/kessl-server/Dockerfile
+      CARGO_PROFILE_RELEASE_DEBUG: "false"
+      CARGO_PROFILE_RELEASE_STRIP: "true"
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install musl
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - name: Set the version
+        run: |
+          sed -i -E "s/^version = \"[^\"]*\"/version = \"$VERSION\"/" Cargo.toml
+          grep -q "^version = \"$VERSION\"" Cargo.toml
+          cargo update --workspace
+      - name: Build
+        run: cargo build --release --locked -p kessl-server --target x86_64-unknown-linux-musl
+      - uses: actions/download-artifact@v8
+        with:
+          name: notices
+          path: legal
+      - name: Package
+        run: |
+          mkdir dist
+          cp LICENSE legal/LICENSE
+          tar -czf "dist/kessl-server-$VERSION-linux-x64.tar.gz" \
+            -C target/x86_64-unknown-linux-musl/release kessl-server \
+            -C "$GITHUB_WORKSPACE/legal" LICENSE THIRD-PARTY-NOTICES.html
+      - uses: actions/upload-artifact@v7
+        with:
+          name: server
+          path: dist/*
+          if-no-files-found: error
+
+  android:
+    name: Android TV app
+    needs: [version, notices]
+    if: needs.version.outputs.new == 'true'
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      NDK_VERSION: "29.0.14206865"
+    steps:
+      - uses: actions/checkout@v7
+      # the app lives in android/: a release without it has no APK
+      - id: present
+        name: Look for the Android app
+        run: |
+          if [ -x android/gradlew ]; then
+            echo "app=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "app=false" >> "$GITHUB_OUTPUT"
+            echo "### No android/ in this commit: no APK in this release" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - if: steps.present.outputs.app == 'true'
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+      - if: steps.present.outputs.app == 'true'
+        uses: gradle/actions/setup-gradle@v5
+      - if: steps.present.outputs.app == 'true'
+        name: Install the NDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION" >/dev/null
+      - if: steps.present.outputs.app == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-linux-androideabi,aarch64-linux-android
+      - if: steps.present.outputs.app == 'true'
+        uses: Swatinem/rust-cache@v2
+      - if: steps.present.outputs.app == 'true'
+        name: Install cargo-ndk
+        run: cargo install cargo-ndk --version 4.1.2 --locked
+      - if: steps.present.outputs.app == 'true'
+        name: Set the version
+        run: |
+          sed -i -E "s/^version = \"[^\"]*\"/version = \"$VERSION\"/" Cargo.toml
+          grep -q "^version = \"$VERSION\"" Cargo.toml
+          cargo update --workspace
+      - if: steps.present.outputs.app == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: notices
+          path: legal
+      - if: steps.present.outputs.app == 'true'
+        name: Build
+        env:
+          ANDROID_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "$ANDROID_KEYSTORE" ]; then
+            echo "$ANDROID_KEYSTORE" | base64 -d > "$RUNNER_TEMP/release.jks"
+            export ANDROID_KEYSTORE_FILE="$RUNNER_TEMP/release.jks"
+          else
+            echo "::warning::ANDROID_KEYSTORE is not set: the APK is signed with a throwaway debug key, it does not update a previous release"
+          fi
+          cd android
+          ./gradlew --no-daemon :tv:assembleRelease -Pkessl.version="$VERSION" \
+            -Pkessl.notices="$GITHUB_WORKSPACE/legal/THIRD-PARTY-NOTICES.html"
+      - if: steps.present.outputs.app == 'true'
+        name: Package
+        run: |
+          mkdir dist
+          cp android/tv/build/outputs/apk/release/tv-release.apk "dist/kessl-tv-$VERSION.apk"
+      - if: steps.present.outputs.app == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: android
+          path: dist/*
+          if-no-files-found: error
+
+  # Pushed once the app and the server are built and tested. The image holds the server job's
+  # binary, the one in the release, instead of compiling it again: the "build" context
+  # replaces the Dockerfile's build stage, and provides its /usr/local/bin/kessl-server.
+  # It also provides the app the server's home page offers, in /usr/local/share/kessl/downloads.
+  image:
+    name: Server image
+    needs: [version, windows, server]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Unpack the server, add the app
+        run: |
+          set -euo pipefail
+          mkdir -p prebuilt/usr/local/bin prebuilt/usr/local/share/kessl/downloads \
+            prebuilt/usr/local/share/doc/kessl
+          tar -xzf "dist/kessl-server-$VERSION-linux-x64.tar.gz" -C prebuilt/usr/local/bin kessl-server
+          tar -xzf "dist/kessl-server-$VERSION-linux-x64.tar.gz" -C prebuilt/usr/local/share/doc/kessl \
+            LICENSE THIRD-PARTY-NOTICES.html
+          # the release's zip without kessl.pdb: users do not need the symbols (54 MB)
+          app="prebuilt/usr/local/share/kessl/downloads/kessl-$VERSION-windows-x64.zip"
+          cp "dist/kessl-$VERSION-windows-x64.zip" "$app"
+          zip -d "$app" kessl.pdb
+          test "$(unzip -Z1 "$app" | LC_ALL=C sort | tr '\n' ' ')" = \
+            "LICENSE.txt THIRD-PARTY-NOTICES.html kessl-cli.exe kessl.exe "
+          cp "dist/kessl-$VERSION-windows-x64.msi" prebuilt/usr/local/share/kessl/downloads/
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: crates/kessl-server/Dockerfile
+          build-contexts: build=prebuilt
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ env.VERSION }}
+            ${{ env.IMAGE }}:latest
+          # the source label links the package to this repository (and its access rights)
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ env.VERSION }}
+
+  release:
+    needs: [version, windows, server, android, image]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          # the update manifest (src/update.rs): the apps read it from the latest release
+          msi="kessl-$VERSION-windows-x64.msi"
+          jq -n --arg version "$VERSION" \
+            --arg url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$tag/$msi" \
+            --arg sha "$(sha256sum "dist/$msi" | cut -d' ' -f1)" \
+            '{version: $version, windows: {url: $url, sha256: $sha}}' > dist/latest.json
+          (cd dist && sha256sum -- * > SHA256SUMS.txt)
+          prev=$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD 2>/dev/null || true)
+          {
+            if [ -n "$prev" ]; then
+              echo "## Changes since $prev"
+              echo
+              git log --no-merges --format='- %s' "$prev..HEAD"
+              echo
+              echo "**Full changelog**: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/$prev...$tag"
+            else
+              echo "## Changes"
+              echo
+              git log --no-merges --format='- %s' HEAD
+            fi
+            echo
+            echo "**Server image**: \`$IMAGE:$VERSION\`"
+          } > notes.md
+          gh release create "$tag" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Kessl $VERSION" \
+            --notes-file notes.md

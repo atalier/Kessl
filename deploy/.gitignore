@@ -1,0 +1,3 @@
+.env
+# the app offered for download, when the image is built from the sources
+downloads/
