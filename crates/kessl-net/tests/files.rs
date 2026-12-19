@@ -72,7 +72,6 @@ async fn files_both_ways() {
         port,
         token: identity.token.clone(),
         fingerprint: identity.fingerprint.clone(),
-        via: None,
     };
     let cc = kessl_net::endpoint::connect(&link).await.unwrap();
     let ep = cc.conn.connect_data_endpoint(0).unwrap();

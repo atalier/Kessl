@@ -377,8 +377,9 @@ private fun AddLinkScreen(connect: (String) -> Unit, cancel: () -> Unit) {
     ) {
         Text("Add a computer", style = MaterialTheme.typography.displaySmall, color = Color.White)
         Text(
-            "On the computer, open Kessl, share it and copy its link (kessl://…). Type or paste it here: " +
-                "the Google TV app on a phone can type on this TV.",
+            "On the computer, open Kessl, turn on \"Accept the share link\", share it and copy its link " +
+                "(kessl://…). Type or paste it here: the Google TV app on a phone can type on this TV. " +
+                "The link works on the computer's network only.",
             style = MaterialTheme.typography.bodyLarge,
             color = Color(0xFFB0B6C0),
         )

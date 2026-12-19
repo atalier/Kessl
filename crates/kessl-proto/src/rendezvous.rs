@@ -11,9 +11,8 @@
 //! which forwards the (still end-to-end encrypted) QUIC packets. The guest then reports how it
 //! went ([`AppMsg::Outcome`]: the server's connection statistics) and closes.
 //!
-//! A guest **without an account** (a share link through the server) says [`AppMsg::Guest`]
-//! instead of Hello, with the host's share id: it gets [`ServerMsg::Route`] at once (no token:
-//! it has the link's), and may ask for the relay like any guest.
+//! Only accounts connect through the server: a guest without one ([`AppMsg::Guest`], from
+//! versions that had share links and one-time codes through the server) is refused.
 //!
 //! Messages: a u32 big-endian length, then JSON, on one bidirectional stream opened by the app.
 
@@ -37,8 +36,8 @@ pub enum AppMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         app: Option<String>,
     },
-    /// First message of a guest with a share link through the server (no account): route it to
-    /// the host sharing under `share`. `app`: the app's version (statistics).
+    /// First message of a guest without an account, from older versions (a share link or a
+    /// one-time code through the server): always refused, with a message saying why.
     Guest {
         share: String,
         local: Vec<SocketAddr>,
@@ -46,17 +45,17 @@ pub enum AppMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         app: Option<String>,
     },
-    /// Share this computer: guests of the account may be sent to it. `share`: also accept
-    /// guests with a share link through the server, under this id (a hash of the link's token).
+    /// Share this computer: guests of the account may be sent to it. `share`: sent by older
+    /// versions (guests with a share link through the server), ignored.
     Host {
         fingerprint: String,
         local: Vec<SocketAddr>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         share: Option<String>,
     },
-    /// From a sharing host: the share ids of its one-time codes now (replaces the previous
-    /// list). A guest with one of them is routed here once. Only to servers that say
-    /// `ServerInfo::codes`.
+    /// From older hosts: the ids of their one-time codes, to route guests holding them.
+    /// Ignored (servers say `ServerInfo::codes` false, but an older host may go by what it
+    /// saved): kept so that it still parses.
     Codes { shares: Vec<String> },
     /// Connect to a computer of the account.
     Open { computer_id: i64, local: Vec<SocketAddr> },
@@ -104,8 +103,7 @@ pub enum ServerMsg {
     Welcome { computer_id: i64, user: UserInfo, public: SocketAddr },
     /// The last request failed (the connection stays usable unless it was Hello).
     Error { message: String },
-    /// To a host: a guest is coming; accept `token` once. Empty `token`: a guest with the share
-    /// link, which authenticates with the link's token.
+    /// To a host: a guest is coming; accept `token` once.
     Incoming { session: u64, token: String, guest: String, candidates: Vec<SocketAddr> },
     /// To a guest: where its host is.
     Route { session: u64, token: String, fingerprint: String, host_name: String, candidates: Vec<SocketAddr> },
@@ -182,6 +180,12 @@ mod tests {
         assert_eq!(old, AppMsg::Host { fingerprint: "f".into(), local: vec![], share: None });
         let msg = AppMsg::Guest { share: "abc".into(), local: vec![], version: 3, app: None };
         assert_eq!(serde_json::from_slice::<AppMsg>(&encode(&msg)[4..]).unwrap(), msg);
+    }
+
+    #[test]
+    fn codes_of_older_hosts_still_parse() {
+        let old: AppMsg = serde_json::from_str(r#"{"type":"codes","shares":[]}"#).unwrap();
+        assert_eq!(old, AppMsg::Codes { shares: vec![] });
     }
 
     #[test]

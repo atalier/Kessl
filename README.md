@@ -7,7 +7,7 @@ over the phone. Remote access, unattended access, game streaming and remote supp
 you can also self-host.
 
 <p align="center">
-  <img src="docs/images/launcher.png" alt="The Kessl launcher: connect with a link or a code, your computers, share this computer" width="420">
+  <img src="docs/images/launcher.png" alt="The Kessl launcher: connect, your computers, share this computer" width="420">
 </p>
 
 - **Low latency, high frame rate.** Hardware video encoding (NVIDIA NVENC, Intel Quick Sync,
@@ -15,8 +15,9 @@ you can also self-host.
 - **Works across the internet without opening ports.** Kessl connects the two computers
   directly (NAT hole punching) and relays the session when no direct path exists.
 - **End-to-end encrypted.** Even when relayed, the server only sees encrypted packets.
-- **No account needed to help someone.** Send a link, or read out a one-time code such as
-  `7KQ2-M9XD-4T`.
+- **Safe by default.** Through a server, only your own computers connect: nothing a stranger
+  could copy, such as a link, opens yours. A share link on your own network is an explicit
+  choice.
 - **Unattended access.** Reach your own computers at any time, sign-in screen and UAC prompts
   included.
 - **Everything you expect:** sound, clipboard, file transfer, several monitors, gamepads (Xbox
@@ -49,20 +50,7 @@ file manager, or with `adb install`). See [android/README.md](android/README.md)
 
 ## Get started
 
-Open **Kessl** from the Start menu. There are three ways to connect, from the simplest to the
-most permanent.
-
-### Help someone right now: a one-time code
-
-1. On the computer to reach, click **Start sharing**, then **One-time code**.
-2. Read the code out (`7KQ2-M9XD-4T`). It works once, for 10 minutes.
-3. On your computer, type the code in the **Connect** field and click **Connect**.
-
-### Share with a link
-
-Click **Start sharing**, then copy the link and send it. Whoever opens it connects: Kessl opens
-by itself when the link is clicked. The link is like a password: anyone holding it can see and
-control your computer while sharing is on.
+Open **Kessl** from the Start menu.
 
 ### Your own computers, from anywhere
 
@@ -70,6 +58,14 @@ On each of your computers, click **Sign in** (with Kessl's server, `relay.kessl.
 own) and approve the sign-in in your browser. Your computers then appear under **Your
 computers**: click **Connect**, wherever you are. Tick **Share from Windows startup** to reach a
 computer even when nobody is signed in to it.
+
+### A share link, on your own network
+
+Off by default. Under **Share this computer**, tick **Accept the share link**, click **Start
+sharing**, then copy the link and send it. Whoever opens it connects: Kessl opens by itself when
+the link is clicked. The link is like a password: anyone holding it can see and control your
+computer while sharing is on. It points straight at your computer, so it works on its network
+(or through a port you open), never through a server.
 
 ### During a session
 
@@ -97,9 +93,9 @@ several monitors, unattended access, privacy and reports, troubleshooting.
 Kessl installs `kessl-cli`, to script it from a terminal:
 
 ```
-kessl-cli host                         # share this computer, print its link
+kessl-cli host                         # share this computer with your other computers
+kessl-cli host --share-link            # also accept its share link, and print it
 kessl-cli connect "kessl://…"          # connect with a link
-kessl-cli connect --code 7KQ2-M9XD-4T  # connect with a one-time code
 kessl-cli login                        # sign in to relay.kessl.app (or: kessl-cli login kessl.example.org)
 kessl-cli computers                    # list your computers
 kessl-cli connect --computer DESKTOP-PC
@@ -130,7 +126,7 @@ See **[deploy/README.md](deploy/README.md)** for ports, configuration, TLS and s
 
 | Port | Where | For |
 |---|---|---|
-| UDP 9420 | host | direct connections with a share link (forward it only for links across the internet without a server) |
+| UDP 9420 | host | direct connections with a share link (forward it only to use a link across the internet) |
 | TCP 8080 | server | web administration and app API, behind a TLS reverse proxy |
 | UDP 9421 | server | rendezvous |
 | UDP 9422–9471 | server | relay, one port per relayed session |

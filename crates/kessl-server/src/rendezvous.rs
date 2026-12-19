@@ -1,8 +1,8 @@
 //! Rendezvous (QUIC, `kessl_proto::rendezvous`): sharing hosts stay connected; guests ask for one
 //! of their computers and get its addresses and a one-time token, the host gets theirs; on
-//! request, a relay port. Guests without an account come with a host's share id (a share link
-//! through this server) and are routed to that host the same way. Each guest request is journaled (`connections`): its result, as the
-//! guest reports it, makes the connection statistics.
+//! request, a relay port. Only accounts connect: guests without one (share links and one-time
+//! codes through the server, in older versions) are refused. Each guest request is journaled
+//! (`connections`): its result, as the guest reports it, makes the connection statistics.
 
 use crate::connections::{Journal, Side};
 use crate::relay::Relay;
@@ -28,10 +28,6 @@ struct Host {
     version: Option<String>,
     public: SocketAddr,
     fingerprint: String,
-    /// Guests with this share id (from a share link) are routed here too.
-    share: Option<String>,
-    /// One-time codes' share ids: a guest with one is routed here, once.
-    codes: Vec<String>,
     candidates: Vec<SocketAddr>,
     tx: mpsc::UnboundedSender<ServerMsg>,
     conn: quinn::Connection,
@@ -179,9 +175,7 @@ async fn handle(st: AppState, conn: quinn::Connection) -> Result<()> {
     let hello = tokio::time::timeout(Duration::from_secs(10), read_msg(&mut recv)).await??;
     let (token, version) = match hello {
         Some(AppMsg::Hello { token, app, .. }) => (token, app),
-        Some(AppMsg::Guest { share, local, app, .. }) => {
-            return handle_link_guest(st, conn, send, recv, public, share, local, app_version(app)).await;
-        }
+        Some(AppMsg::Guest { .. }) => return refuse_guest(conn, send, public).await,
         _ => bail!("expected hello"),
     };
     let version = app_version(version);
@@ -268,18 +262,10 @@ fn handle_msg(
     let error = |message: &str| Some(ServerMsg::Error { message: message.into() });
     match msg {
         AppMsg::Hello { .. } | AppMsg::Guest { .. } => error("already signed in"),
-        AppMsg::Codes { shares } => {
-            let mut hosts = hub.hosts.lock().unwrap();
-            match hosts.get_mut(&app.computer.id).filter(|h| h.conn_id == conn_id) {
-                Some(host) => {
-                    host.codes = shares.into_iter().filter(|s| valid_share(s)).take(MAX_CODES).collect();
-                    None
-                }
-                None => error("share this computer first"),
-            }
-        }
-        AppMsg::Host { fingerprint, local, share } => {
-            let share = share.filter(|s| valid_share(s));
+        // from older hosts: one-time codes are not routed any more
+        AppMsg::Codes { .. } => None,
+        // `share`, from older hosts: guests without an account are not routed any more
+        AppMsg::Host { fingerprint, local, share: _ } => {
             let host = Host {
                 conn_id,
                 user_id: app.user.id,
@@ -287,8 +273,6 @@ fn handle_msg(
                 version: peer.version.clone(),
                 public,
                 fingerprint,
-                share,
-                codes: Vec::new(),
                 candidates: candidates(public, local),
                 tx: tx.clone(),
                 conn: conn.clone(),
@@ -379,126 +363,17 @@ fn handle_msg(
     }
 }
 
-/// One-time codes a host may have at once.
-const MAX_CODES: usize = 8;
+/// Why a guest without an account is refused.
+const ACCOUNTS_ONLY: &str = "This Kessl server only connects accounts: share links and one-time codes through it \
+                             are no longer accepted. Sign in to this server with your account, or ask the \
+                             computer's owner for a link on their own network.";
 
-/// Share ids are hex hashes: anything else is not one.
-fn valid_share(share: &str) -> bool {
-    (16..=64).contains(&share.len()) && share.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-/// A guest with a share link through this server (no account): routed to the host sharing
-/// under that id, then relayed if it asks. The host checks the link's token end to end; this
-/// server never sees it. Only hosts that share a link are reachable this way, so this is no
-/// open relay: a session needs a link a host gave out.
-#[allow(clippy::too_many_arguments)]
-async fn handle_link_guest(
-    st: AppState,
-    conn: quinn::Connection,
-    mut send: quinn::SendStream,
-    mut recv: quinn::RecvStream,
-    public: SocketAddr,
-    share: String,
-    local: Vec<SocketAddr>,
-    version: Option<String>,
-) -> Result<()> {
-    let hub = st.rdv.clone();
-    let guest_candidates = candidates(public, local);
-    let not_shared = "This computer is not shared through the server right now: ask for a new link.";
-    let found = valid_share(&share)
-        .then(|| {
-            let mut hosts = hub.hosts.lock().unwrap();
-            hosts
-                .iter_mut()
-                .find(|(_, h)| h.share.as_deref() == Some(share.as_str()) || h.codes.contains(&share))
-                .map(|(id, h)| {
-                    // a one-time code routes one guest
-                    h.codes.retain(|c| *c != share);
-                    (*id, h.user_id, h.tx.clone(), h.name.clone(), h.version.clone(), h.public, h.fingerprint.clone(), h.candidates.clone())
-                })
-        })
-        .flatten();
-    let Some((computer_id, user_id, host_tx, host_name, host_version, host_public, fingerprint, host_candidates)) = found else {
-        send.write_all(&rdv::encode(&ServerMsg::Error { message: not_shared.into() })).await?;
-        send.finish()?;
-        let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
-        return Ok(());
-    };
-    let session = hub.next_id();
-    let guest_name = format!("guest at {}", public.ip());
-    let incoming = ServerMsg::Incoming {
-        session,
-        token: String::new(), // the guest has the link's
-        guest: guest_name.clone(),
-        candidates: guest_candidates.clone(),
-    };
-    if host_tx.send(incoming).is_err() {
-        send.write_all(&rdv::encode(&ServerMsg::Error { message: not_shared.into() })).await?;
-        return Ok(());
-    }
-    tracing::info!("a guest with a link at {public} opens {host_name} (session {session})");
-    let guest = Side { computer_id: None, name: guest_name, version, public, candidates: guest_candidates };
-    let host = Side {
-        computer_id: Some(computer_id),
-        name: host_name.clone(),
-        version: host_version,
-        public: host_public,
-        candidates: host_candidates.clone(),
-    };
-    hub.journal.opened(user_id, session, guest, host);
-    let route_fingerprint = fingerprint.clone();
-    let route = ServerMsg::Route { session, token: String::new(), fingerprint, host_name, candidates: host_candidates };
-    send.write_all(&rdv::encode(&route)).await?;
-
-    // then: a relay request, the outcome, or nothing
-    let mut reported = false;
-    loop {
-        let msg = match tokio::time::timeout(Duration::from_secs(120), read_msg(&mut recv)).await {
-            Ok(Ok(Some(msg))) => msg,
-            _ => break,
-        };
-        let reply = match msg {
-            AppMsg::Relay { session: s } if s == session => {
-                let refuse = |message: &str| {
-                    hub.journal.relay_requested(session, Err(message));
-                    Some(ServerMsg::Error { message: message.into() })
-                };
-                match &hub.relay {
-                    None => refuse("This server does not relay."),
-                    Some(relay) => {
-                        let hosts = hub.hosts.lock().unwrap();
-                        // the host is still the one routed to (its share, or the code it gave)
-                        match hosts.get(&computer_id).filter(|h| h.fingerprint == route_fingerprint) {
-                            None => refuse("This computer is not shared anymore."),
-                            Some(host) => match relay.allocate(session) {
-                                Ok(Some(alloc)) => {
-                                    let _ = host.tx.send(ServerMsg::Relay { session, port: alloc.port, bind: alloc.host_token });
-                                    tracing::info!("session {session} relayed on port {}", alloc.port);
-                                    hub.journal.relay_requested(session, Ok(alloc.port));
-                                    Some(ServerMsg::Relay { session, port: alloc.port, bind: alloc.guest_token })
-                                }
-                                Ok(None) => refuse("Every relay port is in use: try again later."),
-                                Err(e) => {
-                                    tracing::error!("relay: {e}");
-                                    refuse("The relay failed.")
-                                }
-                            },
-                        }
-                    }
-                }
-            }
-            AppMsg::Outcome { session: s, outcome, ms, remote, error } if s == session && !reported => {
-                reported = true;
-                tracing::info!("session {session}: {} in {ms} ms", outcome.as_str());
-                let error = error.filter(|_| outcome == Outcome::Failed);
-                hub.journal.outcome(session, outcome, ms, remote, error);
-                None
-            }
-            _ => Some(ServerMsg::Error { message: "unexpected message".into() }),
-        };
-        if let Some(reply) = reply {
-            send.write_all(&rdv::encode(&reply)).await?;
-        }
-    }
+/// A guest without an account (a share link or a one-time code through this server, from an
+/// older version): told why it is refused, then closed. Nothing is routed to a host.
+async fn refuse_guest(conn: quinn::Connection, mut send: quinn::SendStream, public: SocketAddr) -> Result<()> {
+    tracing::info!("refused a guest without an account at {public}");
+    send.write_all(&rdv::encode(&ServerMsg::Error { message: ACCOUNTS_ONLY.into() })).await?;
+    send.finish()?;
+    let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
     Ok(())
 }

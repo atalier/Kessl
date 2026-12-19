@@ -44,6 +44,12 @@ impl Recent {
         let plain = unprotect(&from_hex(&self.link)?)?;
         ShareLink::parse(std::str::from_utf8(&plain).ok()?).ok()
     }
+
+    /// A link this user can read but that is refused now (through a server: older versions).
+    fn refused(&self) -> bool {
+        let Some(plain) = from_hex(&self.link).and_then(|b| unprotect(&b)) else { return false };
+        std::str::from_utf8(&plain).is_ok_and(|text| ShareLink::parse(text).is_err())
+    }
 }
 
 /// The kessl server this app is signed in to.
@@ -106,6 +112,9 @@ pub struct Store {
     pub quit_on_close: bool,
     /// The user was told, once, that a closed launcher stays in the notification area.
     pub tray_explained: bool,
+    /// The launcher's host (and the service, installed from it) accepts the share link: anyone
+    /// holding it can see and control this computer. Off unless the user turns it on.
+    pub share_link: bool,
 }
 
 const MAX_RECENT: usize = 20;
@@ -114,14 +123,9 @@ pub fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// Tells recent hosts apart: links through a server share its address, not their share id.
+/// Tells recent hosts apart.
 fn address(link: &ShareLink) -> String {
-    let addr =
-        if link.host.contains(':') { format!("[{}]:{}", link.host, link.port) } else { format!("{}:{}", link.host, link.port) };
-    match &link.via {
-        Some(via) => format!("{addr} #{}", &via.share[..via.share.len().min(8)]),
-        None => addr,
-    }
+    if link.host.contains(':') { format!("[{}]:{}", link.host, link.port) } else { format!("{}:{}", link.host, link.port) }
 }
 
 impl Store {
@@ -130,7 +134,10 @@ impl Store {
     }
 
     pub fn load() -> Self {
-        std::fs::read(Self::path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        let mut store: Self = std::fs::read(Self::path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        // links through a server (older versions) are refused: no use listing them
+        store.recent.retain(|r| !r.refused());
+        store
     }
 
     /// The settings in another folder than this user's (the service's install reads them).
@@ -250,7 +257,7 @@ mod tests {
     use super::*;
 
     fn link(host: &str) -> ShareLink {
-        ShareLink { host: host.into(), port: 9420, token: "secret-token".into(), fingerprint: "ab".repeat(32), via: None }
+        ShareLink { host: host.into(), port: 9420, token: "secret-token".into(), fingerprint: "ab".repeat(32) }
     }
 
     #[test]
@@ -268,6 +275,18 @@ mod tests {
         assert_eq!(back.recent[0].link(), Some(link("10.0.0.1")));
         store.forget("10.0.0.1:9420");
         assert_eq!(store.recent.len(), 1);
+        assert!(!store.recent[0].refused());
+    }
+
+    #[test]
+    fn links_through_a_server_are_refused() {
+        let old = format!("kessl://relay.example.org:9421/?k=t&fp={}&r={}&s=abcd", "ab".repeat(32), "cd".repeat(32));
+        let recent = Recent { name: "PC".into(), address: "x".into(), link: to_hex(&protect(old.as_bytes()).unwrap()), last_used: 0 };
+        assert!(recent.refused());
+        assert_eq!(recent.link(), None);
+        // unreadable (another Windows user's): kept, it is not known to be refused
+        let foreign = Recent { link: "00".into(), ..recent };
+        assert!(!foreign.refused());
     }
 
     #[test]
@@ -300,6 +319,7 @@ mod tests {
         assert!(store.recent.is_empty());
         assert!(!store.reports, "reports are off until the user turns them on");
         assert!(!store.reports_asked, "settings of an older version: the user was never asked");
+        assert!(!store.share_link, "the share link is off until the user turns it on");
         assert_eq!(address(&link("::1")), "[::1]:9420");
         assert_eq!(from_hex("0aff"), Some(vec![0x0a, 0xff]));
         assert_eq!(from_hex("0"), None);

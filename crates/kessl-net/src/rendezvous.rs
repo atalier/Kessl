@@ -1,6 +1,6 @@
 //! Connections through a kessl server (`kessl_proto::rendezvous`): the host's registration
 //! loop, and the guest's connection to one of its account's computers (hole punching, then the
-//! relay if no direct path works).
+//! relay if no direct path works). Only accounts connect through a server.
 
 use crate::endpoint::{ClientConnection, RawSender, client_endpoint, pinned_client_config, ring_constant_time_eq};
 use anyhow::{Context, Result, anyhow, bail};
@@ -130,21 +130,6 @@ impl Rendezvous {
             Ok(_) => bail!("unexpected answer from the server"),
             Err(_) => bail!("the server does not answer"),
         }
-    }
-
-    /// As a guest with a share link through the server (no account): asks for the host sharing
-    /// under `share`; its route comes next.
-    async fn connect_guest(endpoint: &Endpoint, server: SocketAddr, fingerprint: &str, share: &str, local: Vec<SocketAddr>) -> Result<Self> {
-        let guest = AppMsg::Guest {
-            share: share.to_string(),
-            local,
-            version: kessl_proto::PROTOCOL_VERSION,
-            app: Some(env!("CARGO_PKG_VERSION").to_string()),
-        };
-        let (conn, send, msgs) = open(endpoint, server, fingerprint, &guest).await?;
-        let nobody = UserInfo { email: String::new(), name: String::new() };
-        let public = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0);
-        Ok(Self { conn, send, msgs, server, computer_id: 0, user: nobody, public })
     }
 
     pub async fn send(&mut self, msg: &AppMsg) -> Result<()> {
@@ -295,10 +280,6 @@ pub struct HostRegistration {
     pub app_token: String,
     /// Of the host certificate, given to guests.
     pub fingerprint: String,
-    /// Accept guests with a share link through the server, under this id ([`share_id`]).
-    pub share: Option<String>,
-    /// One-time codes: told to the server (when it routes them) as they change.
-    pub codes: Arc<CodeBook>,
     /// Guests of the account are announced with one-time tokens, added here.
     pub tokens: Arc<OneTimeTokens>,
     /// Relayed sessions' bindings, claimed when their guest connects.
@@ -329,38 +310,19 @@ pub async fn host_loop(endpoint: Endpoint, raw: RawSender, reg: HostRegistration
 }
 
 async fn host_session(endpoint: &Endpoint, raw: &RawSender, reg: &HostRegistration) -> anyhow::Error {
-    let HostRegistration { server, app_token, fingerprint, share, codes, tokens, relays, events } = reg;
+    let HostRegistration { server, app_token, fingerprint, tokens, relays, events } = reg;
     let result: Result<()> = async {
         let addr = resolve(server).await?;
         let mut rdv = Rendezvous::connect(endpoint, addr, &server.fingerprint, app_token).await?;
         let local = local_candidates(endpoint.local_addr()?.port());
-        rdv.send(&AppMsg::Host { fingerprint: fingerprint.clone(), local, share: share.clone() }).await?;
+        rdv.send(&AppMsg::Host { fingerprint: fingerprint.clone(), local, share: None }).await?;
         tracing::info!("shared through {} as {} (public address {})", server.rendezvous_host, rdv.user.email, rdv.public);
         events(HostLink::Online { email: rdv.user.email.clone(), public: rdv.public });
-        let mut code_changes = codes.changed.subscribe();
-        code_changes.mark_changed();
-        let mut sent_codes: Option<Vec<String>> = None;
-        // codes expire on their own: the list is checked now and then
-        let mut expiry = tokio::time::interval(Duration::from_secs(30));
-        loop {
-            let msg = tokio::select! {
-                msg = rdv.recv() => match msg {
-                    Some(msg) => msg,
-                    None => break,
-                },
-                _ = code_changes.changed() => {
-                    sync_codes(&mut rdv, server, codes, &mut sent_codes).await?;
-                    continue;
-                }
-                _ = expiry.tick() => {
-                    sync_codes(&mut rdv, server, codes, &mut sent_codes).await?;
-                    continue;
-                }
-            };
+        while let Some(msg) = rdv.recv().await {
             match msg {
                 ServerMsg::Incoming { session, token, guest, candidates } => {
                     tracing::info!("{guest} is coming (session {session}, from {candidates:?})");
-                    tokens.insert(token); // none for a guest with the share link: it has the link's
+                    tokens.insert(token);
                     events(HostLink::Incoming { guest });
                     tokio::spawn(punch(raw.clone(), candidates));
                 }
@@ -380,86 +342,13 @@ async fn host_session(endpoint: &Endpoint, raw: &RawSender, reg: &HostRegistrati
     result.err().unwrap_or_else(|| anyhow!("connection to the server lost"))
 }
 
-/// The id under which a host shares its link through a server: a hash of the link's token, so
-/// the server can route guests without learning the token, and a new token makes a new id.
-pub fn share_id(token: &str) -> String {
+/// An id of a host's access token that does not reveal it: tells whether two identities hold the
+/// same token (the service's host and a user's own identity).
+pub fn token_id(token: &str) -> String {
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
     ctx.update(b"kessl share id\0");
     ctx.update(token.as_bytes());
     hex::encode(&ctx.finish().as_ref()[..16])
-}
-
-/// The share link through `server` for a host whose direct link is `direct`.
-pub fn server_link(server: &ServerInfo, direct: &kessl_proto::link::ShareLink) -> kessl_proto::link::ShareLink {
-    kessl_proto::link::ShareLink {
-        host: server.rendezvous_host.clone(),
-        port: server.rendezvous_port,
-        token: direct.token.clone(),
-        fingerprint: direct.fingerprint.clone(),
-        via: Some(kessl_proto::link::Via { server_fingerprint: server.fingerprint.clone(), share: share_id(&direct.token) }),
-    }
-}
-
-/// Connects with a share link through a server (no account): route from the server, hole
-/// punching and direct attempts, then the relay; authenticated with the link's token.
-pub async fn connect_link(link: &kessl_proto::link::ShareLink, force_relay: bool) -> Result<ClientConnection> {
-    let via = link.via.as_ref().context("not a link through a server")?;
-    let server = ServerInfo {
-        rendezvous_host: link.host.clone(),
-        rendezvous_port: link.port,
-        fingerprint: via.server_fingerprint.clone(),
-        relay: true, // the server says if it does not
-        codes: false,
-    };
-    let auth = GuestAuth::Link { token: link.token.clone(), fingerprint: link.fingerprint.clone() };
-    connect_routed(&server, &via.share, auth, force_relay).await
-}
-
-/// Connects with a one-time code a host gave (through `server`, no account needed).
-pub async fn connect_code(server: &ServerInfo, code: &str, force_relay: bool) -> Result<ClientConnection> {
-    let code = normalize_code(code).context("this is not a Kessl code (10 letters and digits)")?;
-    connect_routed(server, &code_share(&code), GuestAuth::Code(code), force_relay)
-        .await
-        .map_err(|e| {
-            if format!("{e:#}").contains("not shared through the server") {
-                anyhow!("this code is not valid (any more): ask for a new one")
-            } else {
-                e
-            }
-        })
-}
-
-/// How a guest routed by share id authenticates.
-enum GuestAuth {
-    /// A share link: its token, to the host whose certificate it pins.
-    Link { token: String, fingerprint: String },
-    /// A one-time code: a token bound to the host certificate the server names (the code is
-    /// never sent).
-    Code(String),
-}
-
-async fn connect_routed(server: &ServerInfo, share: &str, auth: GuestAuth, force_relay: bool) -> Result<ClientConnection> {
-    let addr = resolve(server).await?;
-    let (endpoint, raw) = client_endpoint()?;
-    let local = local_candidates(endpoint.local_addr()?.port());
-    let mut rdv = Rendezvous::connect_guest(&endpoint, addr, &server.fingerprint, share, local).await?;
-    let (session, _, fingerprint, host_name, candidates) = await_route(&mut rdv).await?;
-    let token = match &auth {
-        GuestAuth::Link { token, fingerprint: pinned } => {
-            if !ring_constant_time_eq(fingerprint.as_bytes(), pinned.as_bytes()) {
-                // the host certificate is pinned from the link either way; say it plainly
-                bail!("the server sent this link to another computer than the one that shared it");
-            }
-            token.clone()
-        }
-        GuestAuth::Code(code) => code_token(code, &fingerprint),
-    };
-    tracing::info!("{host_name} (session {session}, through {}) at {candidates:?}", server.rendezvous_host);
-    let started = Instant::now();
-    let attempt = reach_host(&endpoint, &raw, &mut rdv, server, addr, session, &token, &fingerprint, &host_name, candidates, force_relay).await;
-    // a guest without an account reports how it went too: it is the server's journal, not
-    // the app's reports (the server sees the connection either way)
-    finish(rdv, endpoint, session, &host_name, started, attempt, true).await
 }
 
 /// One-time codes stay valid this long (and work once).
@@ -497,12 +386,7 @@ pub fn normalize_code(input: &str) -> Option<String> {
     (code.len() == CODE_LEN && code.bytes().all(|b| CODE_ALPHABET.contains(&b))).then_some(code)
 }
 
-/// The share id a code is routed by (the server never learns the code).
-pub fn code_share(code: &str) -> String {
-    share_id(&format!("one-time code {code}"))
-}
-
-/// What a guest sends the host for `code`: bound to the host certificate it sees, so a server
+/// What a guest sends the host for `code`: bound to the host certificate it sees, so a machine
 /// in the middle (another certificate) could not use it with the real host.
 pub fn code_token(code: &str, host_fingerprint: &str) -> String {
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
@@ -513,22 +397,17 @@ pub fn code_token(code: &str, host_fingerprint: &str) -> String {
     hex::encode(ctx.finish().as_ref())
 }
 
-/// A host's one-time codes: made on demand, each valid once for [`CODE_LIFETIME`].
+/// A host's one-time codes: made on demand, each valid once for [`CODE_LIFETIME`]. Guests
+/// connecting straight to the host prove them ([`code_token`]); they never go through a server.
+#[derive(Default)]
 pub struct CodeBook {
     codes: Mutex<Vec<(String, Instant)>>,
-    changed: tokio::sync::watch::Sender<()>,
 }
 
 impl std::fmt::Debug for CodeBook {
     // no codes in logs
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "CodeBook({} codes)", self.codes.lock().unwrap().len())
-    }
-}
-
-impl Default for CodeBook {
-    fn default() -> Self {
-        Self { codes: Mutex::default(), changed: tokio::sync::watch::channel(()).0 }
     }
 }
 
@@ -540,22 +419,23 @@ impl CodeBook {
         let mut codes = self.codes.lock().unwrap();
         codes.retain(|(_, at)| at.elapsed() < CODE_LIFETIME);
         codes.push((code, Instant::now()));
-        drop(codes);
-        self.changed.send_replace(());
         shown
     }
 
     /// Ends every code not used yet.
     pub fn revoke_all(&self) {
         self.codes.lock().unwrap().clear();
-        self.changed.send_replace(());
     }
 
-    /// The share ids of the valid codes.
-    fn shares(&self) -> Vec<String> {
+    /// Codes not used yet, and still valid.
+    pub fn len(&self) -> usize {
         let mut codes = self.codes.lock().unwrap();
         codes.retain(|(_, at)| at.elapsed() < CODE_LIFETIME);
-        codes.iter().map(|(c, _)| code_share(c)).collect()
+        codes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     /// True (once) if `token` is a guest's proof of a valid code, for the host certificate
@@ -568,8 +448,6 @@ impl CodeBook {
             return false;
         };
         codes.remove(i);
-        drop(codes);
-        self.changed.send_replace(());
         true
     }
 }
@@ -619,24 +497,6 @@ async fn finish(
             Err(e)
         }
     }
-}
-
-/// Tells the server the host's valid one-time codes, if they changed (and it routes codes).
-async fn sync_codes(rdv: &mut Rendezvous, server: &ServerInfo, codes: &CodeBook, sent: &mut Option<Vec<String>>) -> Result<()> {
-    let shares = codes.shares();
-    if sent.as_ref() == Some(&shares) {
-        return Ok(());
-    }
-    if !server.codes {
-        if !shares.is_empty() {
-            tracing::warn!("this Kessl server does not route one-time codes (it needs an update)");
-        }
-        *sent = Some(shares);
-        return Ok(());
-    }
-    rdv.send(&AppMsg::Codes { shares: shares.clone() }).await?;
-    *sent = Some(shares);
-    Ok(())
 }
 
 /// Connects to a computer of the account: route from the server, hole punching and direct
@@ -765,20 +625,20 @@ mod tests {
         let shown = book.create();
         let code = normalize_code(&shown).unwrap();
         let fp = "ab".repeat(32);
-        assert_eq!(book.shares(), vec![code_share(&code)]);
+        assert_eq!(book.len(), 1);
         assert!(!book.take(&code_token(&code, &"cd".repeat(32)), &fp), "bound to the certificate");
         assert!(!book.take(&code, &fp), "the code itself is not the token");
         assert!(book.take(&code_token(&code, &fp), &fp));
         assert!(!book.take(&code_token(&code, &fp), &fp), "once");
-        assert!(book.shares().is_empty());
+        assert!(book.is_empty());
     }
 
     #[test]
-    fn share_ids() {
-        let id = share_id("secret");
+    fn token_ids() {
+        let id = token_id("secret");
         assert_eq!(id.len(), 32);
-        assert_eq!(id, share_id("secret"));
-        assert_ne!(id, share_id("secret2"));
+        assert_eq!(id, token_id("secret"));
+        assert_ne!(id, token_id("secret2"));
         assert!(!id.contains("secret"));
     }
 

@@ -11,13 +11,13 @@
 //!
 //! Files are never touched as LocalSystem: the host relays a guest's file transfer to a
 //! process it starts as the user signed in at the screen (`kessl service files`), and has
-//! none to offer at the sign-in screen. The user at the screen asks the host for one-time codes
-//! and its state on a local pipe (`\\.\pipe\kessl-service`).
+//! none to offer at the sign-in screen. The user at the screen asks the host for its state on a
+//! local pipe (`\\.\pipe\kessl-service`).
 //!
 //! `kessl service install` (administrator) copies the program to `%ProgramFiles%\kessl`
 //! (a LocalSystem service must not run a program its users can replace), and gives the service
-//! the host identity and server account of the user installing it: links shared before keep
-//! working, and the computer stays the same one in the account. They are kept in
+//! the host identity and server account of the user installing it: the computer stays the same
+//! one in the account (and its link the same, if they accept it). They are kept in
 //! `%ProgramFiles%\kessl\service`, which only administrators and LocalSystem can read.
 
 use crate::store::{Account, Store};
@@ -57,6 +57,9 @@ pub struct ServiceConfig {
     pub account: Option<Account>,
     /// Ignore guests' keyboard, mouse and clipboard.
     pub view_only: bool,
+    /// Accept the share link: anyone holding it controls the computer, at the sign-in screen
+    /// too. Missing (older versions, which always accepted it): off.
+    pub share_link: bool,
     /// The install allowed services to send Ctrl+Alt+Del (a Windows policy): the uninstall
     /// puts it back.
     pub sas_policy_set: bool,
@@ -171,8 +174,29 @@ fn need_admin() -> Result<()> {
 
 /// Installs (or updates) the service and starts it. `from`: the host identity and settings of
 /// the user installing it (their `%APPDATA%\kessl`).
-pub fn install(from: &Path, view_only: bool, no_server: bool) -> Result<()> {
+pub fn install(from: &Path, view_only: bool, no_server: bool, share_link: bool) -> Result<()> {
     need_admin()?;
+    // the account, before anything changes: a service nobody can reach is not worth installing
+    let account = if no_server {
+        None
+    } else {
+        match Store::load_from(from).account {
+            Some(acc) => match acc.for_machine() {
+                Some(machine) => Some(machine),
+                None => {
+                    tracing::warn!("cannot read the account of {} (signed in as another Windows user?)", acc.server);
+                    None
+                }
+            },
+            None => None,
+        }
+    };
+    if account.is_none() && !share_link {
+        bail!(
+            "nobody could connect to the service: sign in to a Kessl server first (kessl-cli login), or accept the \
+             share link (--share-link)"
+        );
+    }
     let manager = manager(SC_MANAGER_ALL_ACCESS)?;
     // an older version may be running from the files about to be replaced
     if let Ok(service) = open(&manager, SERVICE_ALL_ACCESS) {
@@ -205,23 +229,14 @@ pub fn install(from: &Path, view_only: bool, no_server: bool) -> Result<()> {
         std::fs::copy(from.join(file), data.join(file)).with_context(|| format!("cannot copy {file} to the service"))?;
     }
     let previous = ServiceConfig::load(&data);
-    let mut config = ServiceConfig { view_only, sas_policy_set: previous.sas_policy_set, account: None };
-    if !no_server {
-        match Store::load_from(from).account {
-            Some(acc) => match acc.for_machine() {
-                Some(machine) => {
-                    tracing::info!("the service shares through {} as {}", acc.server, acc.email);
-                    config.account = Some(machine);
-                }
-                None => tracing::warn!(
-                    "cannot read the account of {} (signed in as another Windows user?): the service shares \
-                     with links only",
-                    acc.server
-                ),
-            },
-            None => tracing::info!("not signed in to a Kessl server: the service shares with links only"),
-        }
+    match &account {
+        Some(acc) => tracing::info!("the service shares through {} as {}", acc.server, acc.email),
+        None => tracing::info!("not shared through a Kessl server: the service accepts its link only"),
     }
+    if share_link {
+        tracing::warn!("the service accepts the share link: anyone holding it can control this computer");
+    }
+    let mut config = ServiceConfig { view_only, share_link, sas_policy_set: previous.sas_policy_set, account };
     if !config.sas_policy_set {
         config.sas_policy_set = allow_service_sas();
     }
@@ -349,28 +364,28 @@ pub fn uninstall() -> Result<()> {
     Ok(())
 }
 
-/// The links of the service's host (administrators: the identity is theirs to read).
-pub fn status_links() -> Result<(ShareLink, Option<ShareLink>)> {
+/// The link of the service's host, if it accepts it (administrators: the identity is theirs to
+/// read).
+pub fn status_link() -> Result<Option<ShareLink>> {
     let data = data_dir();
     if !data.join("host-cert.der").exists() {
         bail!("cannot read the service's identity (administrators only)");
     }
-    let config = ServiceConfig::load(&data);
-    links(&data, config.account.as_ref())
+    if !ServiceConfig::load(&data).share_link {
+        return Ok(None);
+    }
+    link(&data).map(Some)
 }
 
-/// The direct link and the one through the server (if signed in) of the host identity in `dir`.
-pub fn links(dir: &Path, account: Option<&Account>) -> Result<(ShareLink, Option<ShareLink>)> {
+/// The share link of the host identity in `dir`, on this computer's network.
+pub fn link(dir: &Path) -> Result<ShareLink> {
     let identity = HostIdentity::load_or_create(dir, false)?;
-    let direct = ShareLink {
+    Ok(ShareLink {
         host: kessl_net::rendezvous::primary_lan_ip().map_or_else(|| "127.0.0.1".into(), |ip| ip.to_string()),
         port: kessl_proto::DEFAULT_PORT,
         token: identity.token,
         fingerprint: identity.fingerprint,
-        via: None,
-    };
-    let through = account.map(|acc| kessl_net::rendezvous::server_link(&acc.info, &direct));
-    Ok((direct, through))
+    })
 }
 
 /// Runs `kessl.exe <args>` as administrator (Windows asks the user) and waits for it.
@@ -878,7 +893,7 @@ pub fn agent() -> Result<()> {
     let data = data_dir();
     let config = ServiceConfig::load(&data);
     let server = config.account.as_ref().and_then(|acc| match crate::account::server_account(acc) {
-        Ok((info, token)) => Some(kessl_host::ServerAccount { info, token, url: acc.server.clone() }),
+        Ok((info, token)) => Some(kessl_host::ServerAccount { info, token }),
         Err(e) => {
             tracing::warn!("not sharing through {}: {e:#}", acc.server);
             None
@@ -887,11 +902,10 @@ pub fn agent() -> Result<()> {
     let identity = HostIdentity::load_or_create(&data, false)?;
     let status = Arc::new(Mutex::new(AgentStatus {
         fingerprint: identity.fingerprint.clone(),
-        share_id: kessl_net::rendezvous::share_id(&identity.token),
+        token_id: kessl_net::rendezvous::token_id(&identity.token),
+        share_link: config.share_link,
         ..Default::default()
     }));
-    let codes = Arc::new(kessl_net::rendezvous::CodeBook::default());
-    let server_codes = server.as_ref().is_some_and(|s| s.info.codes);
 
     // a thread of its own, not spawn_blocking: the runtime would wait for it at the end, and a
     // host ending on an error would never exit
@@ -912,7 +926,7 @@ pub fn agent() -> Result<()> {
             match e {
                 // the link holds the access key: not for the log
                 kessl_host::HostEvent::Ready(link) => {
-                    tracing::info!("ready (link {})", if link.via.is_some() { "through the server" } else { "direct" })
+                    tracing::info!("ready ({})", if link.is_some() { "the share link is accepted" } else { "no share link" })
                 }
                 kessl_host::HostEvent::GuestConnected(g) => {
                     tracing::info!("guest {g} connected");
@@ -927,33 +941,32 @@ pub fn agent() -> Result<()> {
                 kessl_host::HostEvent::Server(HostLink::Online { email, .. }) => {
                     tracing::info!("shared through the server as {email}");
                     s.server = Some((true, format!("Your computers ({email}) can connect through the server")));
-                    s.codes = server_codes;
                 }
                 kessl_host::HostEvent::Server(HostLink::Offline { reason, retrying }) => {
                     tracing::warn!("server unreachable: {reason}");
                     let retry = if retrying { " (retrying)" } else { "" };
                     s.server = Some((false, format!("Server unreachable: {reason}{retry}")));
-                    s.codes = false;
                 }
                 kessl_host::HostEvent::Server(HostLink::Incoming { .. }) => {}
             }
         })
     };
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).thread_name("kessl-net").enable_all().build()?;
-    runtime.spawn(serve_control(status, codes.clone()));
+    runtime.spawn(serve_control(status));
     let open_files: kessl_host::OpenFiles = Arc::new(|guest| Box::pin(async move { open_files(guest).await }));
     runtime.block_on(kessl_host::serve(
         kessl_host::HostConfig {
             bind: std::net::SocketAddr::from(([0u16; 8], kessl_proto::DEFAULT_PORT)),
             config_dir: data,
             rotate_token: false,
+            allow_link: config.share_link,
             public_addr: None,
             host_name: crate::hostname(),
             test_pattern: false,
             allow_input: !config.view_only,
             files: kessl_host::FileAccess::Delegate(open_files),
             server,
-            codes,
+            codes: Default::default(),
         },
         events,
         stopped,
@@ -1098,7 +1111,7 @@ pub fn files() -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Asking the service's host (one-time codes, state)
+// Asking the service's host (state)
 
 /// Served by the service's host to the user at the computer's screen.
 #[cfg(not(test))]
@@ -1109,31 +1122,25 @@ const CONTROL_PIPE: &str = r"\\.\pipe\kessl-service-test";
 /// What the service's host tells the user at the screen.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AgentStatus {
-    /// Of the host certificate, and the share id of its token ([`kessl_net::rendezvous::share_id`]):
-    /// whether the links of a user's own identity are the service's.
+    /// Of the host certificate, and an id of its token ([`kessl_net::rendezvous::token_id`]):
+    /// whether the link of a user's own identity is the service's.
     pub fingerprint: String,
-    pub share_id: String,
+    pub token_id: String,
+    /// The host accepts the share link.
+    pub share_link: bool,
     /// Sharing through the server: (ok, text).
     pub server: Option<(bool, String)>,
     pub guests: Vec<String>,
-    /// One-time codes can be made (through the server).
-    pub codes: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Request {
     Status,
-    /// A one-time code.
-    Code,
-    /// Revoke the codes not used yet.
-    Revoke,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Reply {
     Status(AgentStatus),
-    Code(String),
-    Done,
     Refused(String),
 }
 
@@ -1167,8 +1174,8 @@ fn control_pipe(first: bool) -> Result<tokio::net::windows::named_pipe::NamedPip
     }
 }
 
-/// Answers the user at the computer's screen (the launcher, `kessl-cli service code`).
-async fn serve_control(status: Arc<Mutex<AgentStatus>>, codes: Arc<kessl_net::rendezvous::CodeBook>) {
+/// Answers the user at the computer's screen (the launcher, `kessl-cli service status`).
+async fn serve_control(status: Arc<Mutex<AgentStatus>>) {
     let session = own_session();
     let mut next: Option<tokio::net::windows::named_pipe::NamedPipeServer> = None;
     // the first instance makes the pipe ours: retried while another process holds the name
@@ -1197,9 +1204,9 @@ async fn serve_control(status: Arc<Mutex<AgentStatus>>, codes: Arc<kessl_net::re
         // the next instance before answering, so that the pipe keeps existing (made again by
         // the loop if this fails)
         next = control_pipe(false).ok();
-        let (status, codes) = (status.clone(), codes.clone());
+        let status = status.clone();
         tokio::spawn(async move {
-            if let Err(e) = answer(pipe, session, &status, &codes).await {
+            if let Err(e) = answer(pipe, session, &status).await {
                 tracing::debug!("{CONTROL_PIPE}: {e:#}");
             }
         });
@@ -1210,7 +1217,6 @@ async fn answer(
     pipe: tokio::net::windows::named_pipe::NamedPipeServer,
     session: u32,
     status: &Mutex<AgentStatus>,
-    codes: &kessl_net::rendezvous::CodeBook,
 ) -> Result<()> {
     use std::os::windows::io::AsRawHandle;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
@@ -1227,15 +1233,6 @@ async fn answer(
     } else {
         match serde_json::from_str::<Request>(line.trim())? {
             Request::Status => Reply::Status(status.lock().unwrap().clone()),
-            Request::Code if status.lock().unwrap().codes => {
-                tracing::info!("one-time code made for the user at the screen");
-                Reply::Code(codes.create())
-            }
-            Request::Code => Reply::Refused("one-time codes go through a Kessl server: the service is not online there".into()),
-            Request::Revoke => {
-                codes.revoke_all();
-                Reply::Done
-            }
         }
     };
     let mut out = serde_json::to_vec(&reply)?;
@@ -1284,9 +1281,8 @@ mod tests {
     #[test]
     fn control_pipe_answers_the_user_at_the_screen() {
         let status = Arc::new(Mutex::new(AgentStatus { fingerprint: "ab".repeat(32), ..Default::default() }));
-        let codes = Arc::new(kessl_net::rendezvous::CodeBook::default());
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
-        runtime.spawn(serve_control(status.clone(), codes));
+        runtime.spawn(serve_control(status.clone()));
         let ask = |request| {
             for _ in 0..100 {
                 match super::ask(&request) {
@@ -1298,12 +1294,10 @@ mod tests {
         };
         let Reply::Status(s) = ask(Request::Status) else { panic!("not a status") };
         assert_eq!(s.fingerprint, "ab".repeat(32));
-        // codes only once online through a server
-        assert!(matches!(ask(Request::Code), Reply::Refused(_)));
-        status.lock().unwrap().codes = true;
-        let Reply::Code(code) = ask(Request::Code) else { panic!("no code") };
-        assert!(kessl_net::rendezvous::normalize_code(&code).is_some());
-        assert!(matches!(ask(Request::Revoke), Reply::Done));
+        assert!(!s.share_link);
+        status.lock().unwrap().share_link = true;
+        let Reply::Status(s) = ask(Request::Status) else { panic!("not a status") };
+        assert!(s.share_link);
     }
 
     #[test]

@@ -1,8 +1,8 @@
 //! kessl — low-latency remote desktop built on the Kyber SDK.
 //!
 //! `kessl`                      the launcher window (connect, recent hosts, share this computer)
-//! `kessl host`                 share this machine
-//! `kessl connect <link>`       connect to a host
+//! `kessl host`                 share this machine (with your account's computers)
+//! `kessl connect <link>`       connect to a host that accepts its share link
 //! `kessl login <server>`       sign in to a kessl server (your computers, from anywhere)
 //! `kessl connect --computer X` connect to a computer of the account
 //! `kessl reports on|off`       send crash and connection reports, or not (off by default)
@@ -43,7 +43,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Share this computer: wait for guests holding the share link.
+    /// Share this computer: your computers signed in to the same Kessl server can connect (and,
+    /// with --share-link, anyone holding the link).
     Host {
         /// UDP address to listen on.
         #[arg(long, default_value_t = SocketAddr::from(([0u16; 8], kessl_proto::DEFAULT_PORT)))]
@@ -54,6 +55,10 @@ enum Command {
         /// Generate a new access token, revoking every link shared before.
         #[arg(long)]
         new_token: bool,
+        /// Accept the share link: anyone holding it can see and control this computer (on this
+        /// network, or through an open port).
+        #[arg(long)]
+        share_link: bool,
         /// Directory holding the host certificate and token.
         #[arg(long)]
         config_dir: Option<PathBuf>,
@@ -63,28 +68,19 @@ enum Command {
         /// View only: ignore keyboard, mouse and clipboard from guests.
         #[arg(long)]
         view_only: bool,
-        /// Do not share through the kessl server this computer is signed in to (link only).
+        /// Do not share through the kessl server this computer is signed in to (with
+        /// --share-link: link only).
         #[arg(long)]
         no_server: bool,
-        /// Also print a one-time code: valid once, for 10 minutes (through the server).
-        #[arg(long, conflicts_with = "no_server")]
-        code: bool,
     },
     /// Connect to a host.
     Connect {
-        /// Share link printed by `kessl host` (kessl://...).
-        #[arg(required_unless_present_any = ["computer", "code"])]
+        /// Share link printed by `kessl host --share-link` (kessl://...).
+        #[arg(required_unless_present = "computer")]
         link: Option<String>,
         /// A computer of your account (name or id), through the kessl server.
         #[arg(long, conflicts_with = "link")]
         computer: Option<String>,
-        /// A one-time code the host gave (XXXX-XXXX-XX), through the server.
-        #[arg(long, conflicts_with_all = ["link", "computer"])]
-        code: Option<String>,
-        /// The server of the code (default: the one this computer is signed in to, else kessl's
-        /// public server).
-        #[arg(long, requires = "code")]
-        server: Option<String>,
         /// Video bitrate in Mbit/s: the most the host sends (less when the network carries less).
         #[arg(long, default_value_t = 20)]
         bitrate: u32,
@@ -161,26 +157,28 @@ enum Command {
 #[derive(Subcommand)]
 enum ServiceAction {
     /// Install the service and start it (administrator). It shares with your host identity
-    /// (the links you shared keep working) and through the server you are signed in to.
+    /// through the server you are signed in to.
     Install {
         /// View only: ignore keyboard, mouse and clipboard from guests.
         #[arg(long)]
         view_only: bool,
-        /// Do not share through the kessl server this computer is signed in to (link only).
+        /// Do not share through the kessl server this computer is signed in to (with
+        /// --share-link: link only).
         #[arg(long)]
         no_server: bool,
+        /// Accept your share link: anyone holding it can see and control this computer, at the
+        /// sign-in screen too.
+        #[arg(long)]
+        share_link: bool,
         /// The user settings to take the identity and account from (default: yours).
         #[arg(long, hide = true)]
         from: Option<PathBuf>,
     },
     /// Stop the service and remove it (administrator).
     Uninstall,
-    /// Whether the service is installed and running, its guests (and its links, for
-    /// administrators).
+    /// Whether the service is installed and running, its guests (and its link, for
+    /// administrators, when it accepts it).
     Status,
-    /// A one-time code for the service's host: valid once, for 10 minutes (through the server;
-    /// for the user at the computer's screen).
-    Code,
     /// Start the service if it is installed (the installer runs this after an update).
     #[command(hide = true)]
     Start,
@@ -312,7 +310,7 @@ fn main() -> Result<()> {
             println!("Installing Kessl {}…", available.version);
             Ok(())
         }
-        Command::Host { bind, public_addr, new_token, config_dir, test_pattern, view_only, no_server, code } => {
+        Command::Host { bind, public_addr, new_token, share_link, config_dir, test_pattern, view_only, no_server } => {
             if bind.port() == kessl_proto::DEFAULT_PORT && service::state() == service::State::Running {
                 anyhow::bail!(
                     "the Kessl service shares this computer already (kessl-cli service status); \
@@ -320,6 +318,12 @@ fn main() -> Result<()> {
                 );
             }
             let server = if no_server { None } else { server_account() };
+            if server.is_none() && !share_link {
+                anyhow::bail!(
+                    "nobody could connect: sign in to a Kessl server (kessl-cli login) so that your computers can, \
+                     or accept the share link (--share-link)"
+                );
+            }
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(4)
                 .thread_name("kessl-net")
@@ -329,6 +333,7 @@ fn main() -> Result<()> {
                 bind,
                 config_dir: config_dir.unwrap_or_else(kessl_net::identity::default_config_dir),
                 rotate_token: new_token,
+                allow_link: share_link,
                 public_addr,
                 host_name: hostname(),
                 test_pattern,
@@ -336,7 +341,7 @@ fn main() -> Result<()> {
                 files: kessl_host::FileAccess::Here,
                 server,
                 codes: Default::default(),
-            }, code));
+            }));
             if let Err(e) = &hosted {
                 report::failure("Hosting stopped with an error", e);
             }
@@ -345,8 +350,6 @@ fn main() -> Result<()> {
         Command::Connect {
             link,
             computer,
-            code,
-            server,
             bitrate,
             fixed_bitrate,
             fps,
@@ -362,14 +365,13 @@ fn main() -> Result<()> {
             if no_input && !send.is_empty() {
                 anyhow::bail!("--send needs control of the host: not with --no-input");
             }
-            let (target, saved) = match (link, computer, code) {
-                (Some(link), _, _) => {
+            let (target, saved) = match (link, computer) {
+                (Some(link), _) => {
                     let link = kessl_proto::link::ShareLink::parse(&link)?;
                     (kessl_client::Target::Link(link.clone()), Some(link))
                 }
-                (None, Some(name), _) => (computer_target(&name)?, None),
-                (None, None, Some(code)) => (code_target(&code, server.as_deref())?, None),
-                (None, None, None) => anyhow::bail!("give a link, --computer or --code"),
+                (None, Some(name)) => (computer_target(&name)?, None),
+                (None, None) => anyhow::bail!("give a link or --computer"),
             };
             let codecs = match codec {
                 CodecArg::H264 => vec![VideoCodec::H264, VideoCodec::Hevc],
@@ -472,9 +474,9 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Service { action } => match action {
-            ServiceAction::Install { view_only, no_server, from } => {
+            ServiceAction::Install { view_only, no_server, share_link, from } => {
                 let from = from.unwrap_or_else(kessl_net::identity::default_config_dir);
-                service::install(&from, view_only, no_server)?;
+                service::install(&from, view_only, no_server, share_link)?;
                 println!("The Kessl service shares this computer, from Windows startup and at the sign-in screen.");
                 Ok(())
             }
@@ -505,34 +507,18 @@ fn main() -> Result<()> {
                             }
                         }
                         Ok(service::Reply::Refused(why)) => println!("{why}"),
-                        Ok(other) => println!("unexpected answer: {other:?}"),
                         Err(e) => println!("{e:#}"),
                     }
                 }
                 if state != service::State::NotInstalled {
-                    match service::status_links() {
-                        Ok((direct, through)) => {
-                            println!("\nLink: {direct}");
-                            if let Some(through) = through {
-                                println!("Through the server (works from anywhere): {through}");
-                            }
-                        }
+                    match service::status_link() {
+                        Ok(Some(link)) => println!("\nLink (anyone holding it can control this computer): {link}"),
+                        Ok(None) => println!("\nThe share link is not accepted (kessl-cli service install --share-link)"),
                         Err(e) => println!("{e:#}"),
                     }
                 }
                 Ok(())
             }
-            ServiceAction::Code => match service::ask(&service::Request::Code)? {
-                service::Reply::Code(code) => {
-                    println!(
-                        "One-time code: {code}\n\nValid once, for {} minutes: kessl-cli connect --code {code}",
-                        kessl_net::rendezvous::CODE_LIFETIME.as_secs() / 60
-                    );
-                    Ok(())
-                }
-                service::Reply::Refused(why) => anyhow::bail!("{why}"),
-                other => anyhow::bail!("unexpected answer from the service's host: {other:?}"),
-            },
             ServiceAction::Run => service::run(),
             ServiceAction::Files => {
                 let done = service::files();
@@ -561,31 +547,12 @@ fn signed_in() -> Result<store::Account> {
 fn server_account() -> Option<kessl_host::ServerAccount> {
     let acc = store::Store::load().account?;
     match account::server_account(&acc) {
-        Ok((info, token)) => Some(kessl_host::ServerAccount { info, token, url: acc.server.clone() }),
+        Ok((info, token)) => Some(kessl_host::ServerAccount { info, token }),
         Err(e) => {
             tracing::warn!("not sharing through {}: {e:#}", acc.server);
             None
         }
     }
-}
-
-/// A one-time code, through `server` or the one this computer is signed in to.
-pub(crate) fn code_target(code: &str, server: Option<&str>) -> Result<kessl_client::Target> {
-    if kessl_net::rendezvous::normalize_code(code).is_none() {
-        anyhow::bail!("{code} is not a Kessl code (XXXX-XXXX-XX)");
-    }
-    let url = match server {
-        Some(s) => account::normalize_url(s)?,
-        None => match store::Store::load().account {
-            Some(a) => a.server,
-            None => account::normalize_url(kessl_proto::DEFAULT_SERVER)?,
-        },
-    };
-    let info = account::info(&url)?;
-    if !info.codes {
-        anyhow::bail!("{url} does not route one-time codes (it needs an update)");
-    }
-    Ok(kessl_client::Target::Code { server: info, code: code.to_string() })
 }
 
 /// A computer of the account, by name or id, to connect to through the server.

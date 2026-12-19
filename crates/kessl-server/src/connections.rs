@@ -20,7 +20,8 @@ const MAX_TEXT: usize = 500;
 /// One side of a connection, as the rendezvous sees it.
 #[derive(Debug, Clone)]
 pub struct Side {
-    /// None: a guest with a share link (no account).
+    /// None: a guest without an account (share links through the server, before they were
+    /// refused: older journal entries only).
     pub computer_id: Option<i64>,
     pub name: String,
     pub version: Option<String>,
