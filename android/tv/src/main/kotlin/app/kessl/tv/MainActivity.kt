@@ -261,9 +261,16 @@ private fun HomeScreen(
                             modifier = Modifier.size(260.dp, 146.dp).let { if (c == computers.first()) it.focusRequester(firstComputer) else it },
                         ) {
                             Column(Modifier.fillMaxSize().padding(18.dp), verticalArrangement = Arrangement.SpaceBetween) {
-                                Text(c.name, style = MaterialTheme.typography.titleLarge, maxLines = 1)
+                                Column {
+                                    Text(c.name, style = MaterialTheme.typography.titleLarge, maxLines = 1)
+                                    c.owner?.let { Text("$it's computer", style = MaterialTheme.typography.bodySmall, color = Dim, maxLines = 1) }
+                                }
                                 Text(
-                                    if (c.online) "Shared: ready" else "Not shared right now",
+                                    when {
+                                        !c.online -> "Not shared right now"
+                                        c.owner != null -> "Shared: they accept each session"
+                                        else -> "Shared: ready"
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = if (c.online) Color(0xFF8FE3A0) else Dim,
                                 )

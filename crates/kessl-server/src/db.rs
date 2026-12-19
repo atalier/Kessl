@@ -255,6 +255,122 @@ pub async fn delete_computer(pool: &PgPool, id: i64, user_id: i64) -> Result<boo
     Ok(done.rows_affected() == 1)
 }
 
+/// `user_id`'s own computer `id`.
+pub async fn own_computer(pool: &PgPool, id: i64, user_id: i64) -> Result<Option<Computer>> {
+    Ok(sqlx::query_as(&format!("SELECT {COMPUTER} FROM computers WHERE id = $1 AND user_id = $2"))
+        .bind(id)
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await?)
+}
+
+// --- allow lists: other accounts that may connect to a computer ---
+
+/// What an account may do with a computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// Its own: connects without asking.
+    Owner,
+    /// On its allow list: the person at the computer's screen accepts each session.
+    Allowed,
+}
+
+/// Whether `user_id` may connect to computer `computer_id`, and how. None: not at all (or no
+/// such computer, or its owner is disabled).
+pub async fn access(pool: &PgPool, computer_id: i64, user_id: i64) -> Result<Option<Access>> {
+    let row: Option<(bool, bool)> = sqlx::query_as(
+        "SELECT c.user_id = $2, EXISTS (SELECT 1 FROM computer_access a WHERE a.computer_id = c.id AND a.user_id = $2) \
+         FROM computers c JOIN users o ON o.id = c.user_id WHERE c.id = $1 AND NOT o.disabled",
+    )
+    .bind(computer_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(match row {
+        Some((true, _)) => Some(Access::Owner),
+        Some((false, true)) => Some(Access::Allowed),
+        _ => None,
+    })
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct AllowedUser {
+    pub user_id: i64,
+    pub email: String,
+    pub name: String,
+    pub added_at: DateTime<Utc>,
+}
+
+/// The allow list of a computer.
+pub async fn allowed_users(pool: &PgPool, computer_id: i64) -> Result<Vec<AllowedUser>> {
+    Ok(sqlx::query_as(
+        "SELECT u.id AS user_id, u.email, u.name, a.added_at FROM computer_access a JOIN users u ON u.id = a.user_id \
+         WHERE a.computer_id = $1 ORDER BY lower(u.name), u.email",
+    )
+    .bind(computer_id)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Why an account could not be added to an allow list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllowError {
+    NoSuchUser,
+    Owner,
+    NotHost,
+}
+
+/// Puts the account of `email` on the allow list of `computer` (the caller checked it is the
+/// session user's). Adding it twice is fine.
+pub async fn allow(pool: &PgPool, computer: &Computer, email: &str) -> Result<Result<User, AllowError>> {
+    if !computer.can_host {
+        return Ok(Err(AllowError::NotHost));
+    }
+    let Some(user) = user_by_email(pool, &email.trim().to_lowercase()).await? else {
+        return Ok(Err(AllowError::NoSuchUser));
+    };
+    if user.id == computer.user_id {
+        return Ok(Err(AllowError::Owner));
+    }
+    sqlx::query("INSERT INTO computer_access (computer_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+        .bind(computer.id)
+        .bind(user.id)
+        .execute(pool)
+        .await?;
+    Ok(Ok(user))
+}
+
+/// Takes `user_id` off the allow list of computer `computer_id`.
+pub async fn disallow(pool: &PgPool, computer_id: i64, user_id: i64) -> Result<bool> {
+    let done = sqlx::query("DELETE FROM computer_access WHERE computer_id = $1 AND user_id = $2")
+        .bind(computer_id)
+        .bind(user_id)
+        .execute(pool)
+        .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+/// A computer of another account that lets `user_id` connect.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct SharedComputer {
+    #[sqlx(flatten)]
+    pub computer: Computer,
+    pub owner_email: String,
+    pub owner_name: String,
+}
+
+/// The computers other (enabled) accounts let `user_id` connect to.
+pub async fn shared_with(pool: &PgPool, user_id: i64) -> Result<Vec<SharedComputer>> {
+    Ok(sqlx::query_as(
+        "SELECT c.id, c.user_id, c.name, c.created_at, c.last_seen_at, c.can_host, o.email AS owner_email, o.name AS owner_name \
+         FROM computer_access a JOIN computers c ON c.id = a.computer_id JOIN users o ON o.id = c.user_id \
+         WHERE a.user_id = $1 AND c.user_id <> $1 AND c.can_host AND NOT o.disabled ORDER BY lower(o.name), lower(c.name), c.id",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?)
+}
+
 // --- device authorization (app sign-in) ---
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -766,5 +882,71 @@ mod tests {
         delete_user(&db, user).await.unwrap();
         delete_user(&db, other).await.unwrap();
         assert!(session_report(&db, direct).await.unwrap().is_none(), "deleted with the account");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs DATABASE_URL"]
+    async fn allow_lists() {
+        let db = connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL")).await.unwrap();
+        migrate(&db).await.unwrap();
+        let tag = crate::auth::random_token()[..8].to_lowercase();
+        let owner = create_user(&db, &format!("owner-{tag}@test.invalid"), "Owner", None, false).await.unwrap();
+        let friend_email = format!("friend-{tag}@test.invalid");
+        let friend = create_user(&db, &friend_email, "Friend", None, false).await.unwrap();
+        let stranger = create_user(&db, &format!("stranger-{tag}@test.invalid"), "Stranger", None, false).await.unwrap();
+        let computer = |user: i64, name: &'static str, can_host: bool| {
+            let db = db.clone();
+            async move {
+                let id: i64 = sqlx::query_scalar(
+                    "INSERT INTO computers (user_id, machine_id, name, token_hash, can_host) VALUES ($1, $2, $2, $3, $4) RETURNING id",
+                )
+                .bind(user)
+                .bind(name)
+                .bind(crate::auth::random_token().into_bytes())
+                .bind(can_host)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+                own_computer(&db, id, user).await.unwrap().unwrap()
+            }
+        };
+        let desk = computer(owner, "DESK", true).await;
+        let tv = computer(owner, "TV", false).await;
+        assert!(own_computer(&db, desk.id, friend).await.unwrap().is_none(), "only the owner's");
+
+        assert_eq!(access(&db, desk.id, owner).await.unwrap(), Some(Access::Owner));
+        assert_eq!(access(&db, desk.id, friend).await.unwrap(), None);
+        assert_eq!(access(&db, i64::MAX, owner).await.unwrap(), None);
+
+        assert_eq!(allow(&db, &desk, "nobody@test.invalid").await.unwrap().err(), Some(AllowError::NoSuchUser));
+        assert_eq!(allow(&db, &desk, &format!("Owner-{tag}@test.invalid")).await.unwrap().err(), Some(AllowError::Owner));
+        assert_eq!(allow(&db, &tv, &friend_email).await.unwrap().err(), Some(AllowError::NotHost));
+        let added = allow(&db, &desk, &format!(" {} ", friend_email.to_uppercase())).await.unwrap().unwrap();
+        assert_eq!(added.id, friend);
+        allow(&db, &desk, &friend_email).await.unwrap().unwrap(); // twice is fine
+        assert_eq!(allowed_users(&db, desk.id).await.unwrap().iter().map(|u| u.user_id).collect::<Vec<_>>(), [friend]);
+
+        assert_eq!(access(&db, desk.id, friend).await.unwrap(), Some(Access::Allowed));
+        assert_eq!(access(&db, desk.id, stranger).await.unwrap(), None);
+        let shared = shared_with(&db, friend).await.unwrap();
+        assert_eq!(shared.iter().map(|s| (s.computer.id, s.owner_name.as_str())).collect::<Vec<_>>(), [(desk.id, "Owner")]);
+        assert!(shared_with(&db, stranger).await.unwrap().is_empty());
+
+        // a disabled owner's computers are out of reach
+        update_user(&db, owner, "Owner", false, true).await.unwrap();
+        assert_eq!(access(&db, desk.id, friend).await.unwrap(), None);
+        assert!(shared_with(&db, friend).await.unwrap().is_empty());
+        update_user(&db, owner, "Owner", false, false).await.unwrap();
+
+        assert!(disallow(&db, desk.id, friend).await.unwrap());
+        assert!(!disallow(&db, desk.id, friend).await.unwrap());
+        assert_eq!(access(&db, desk.id, friend).await.unwrap(), None);
+
+        // deleting the friend's account empties the lists it was on
+        allow(&db, &desk, &friend_email).await.unwrap().unwrap();
+        delete_user(&db, friend).await.unwrap();
+        assert!(allowed_users(&db, desk.id).await.unwrap().is_empty());
+        delete_user(&db, owner).await.unwrap();
+        delete_user(&db, stranger).await.unwrap();
     }
 }

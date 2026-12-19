@@ -27,7 +27,9 @@ data class Account(
 }
 
 /** A computer of the account, as the server lists it. */
-data class RemoteComputer(val id: Long, val name: String, val online: Boolean, val lastSeen: Long?)
+/** A computer to connect to. [owner]: the name of its account when it is not this one's (shared
+ * with it: the person at that computer accepts each session). */
+data class RemoteComputer(val id: Long, val name: String, val online: Boolean, val lastSeen: Long?, val owner: String? = null)
 
 /** A sign-in waiting for approval in a browser. */
 data class LoginPending(
@@ -164,20 +166,26 @@ object ServerApi {
         }
     }
 
-    /** Computers that can be connected to, online ones first. Throws [SignedOutException]. */
+    /** Computers that can be connected to: the account's, then those shared with it, online ones
+     * first. Throws [SignedOutException]. */
     fun computers(account: Account): List<RemoteComputer> {
         val r = call("GET", "${account.server}$API/computers", token = account.token)
         if (r.status == 401) throw SignedOutException()
-        val list = r.ok(account.server).getJSONArray("computers")
-        return (0 until list.length()).map {
-            val c = list.getJSONObject(it)
+        val body = r.ok(account.server)
+        fun parse(list: org.json.JSONArray?): List<RemoteComputer> = (0 until (list?.length() ?: 0)).map {
+            val c = list!!.getJSONObject(it)
             RemoteComputer(
                 id = c.getLong("id"),
                 name = c.getString("name"),
                 online = c.getBoolean("online"),
                 lastSeen = if (c.isNull("last_seen")) null else c.getLong("last_seen"),
+                owner = c.optJSONObject("owner")?.optString("name")?.takeIf { it.isNotEmpty() },
             )
-        }.filter { it.id != account.computerId }.sortedWith(compareBy({ !it.online }, { it.name.lowercase() }))
+        }
+        val order = compareBy<RemoteComputer>({ !it.online }, { it.name.lowercase() })
+        // older servers have no "shared"
+        return parse(body.getJSONArray("computers")).filter { it.id != account.computerId }.sortedWith(order) +
+            parse(body.optJSONArray("shared")).sortedWith(order)
     }
 
     /** Forgets this device's token on the server (best effort). */

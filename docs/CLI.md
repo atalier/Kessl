@@ -16,11 +16,11 @@ shows the version and the commit it was built from.
 | Command | What it does |
 |---|---|
 | *(none)* | Opens the launcher window |
-| `host` | Shares this computer with your account's computers (and, with `--share-link`, prints its share link) |
+| `host` | Shares this computer with your account's computers, and with the accounts you let in, after a question on the screen (and, with `--share-link`, prints its share link) |
 | `connect <link>` | Connects to a host that accepts its share link |
 | `login [server]` | Signs this computer in to a server (default `relay.kessl.app`): shows a code and opens the browser to approve it |
 | `logout` | Signs this computer out of its server |
-| `computers` | Lists the computers of your account |
+| `computers` | Lists the computers of your account, and those other accounts share with you |
 | `reports [on\|off]` | Shows, or turns on or off, crash and connection reports |
 | `update [--check]` | Installs a newer Kessl (Windows asks for administrator rights); `--check` only tells |
 | `service install\|uninstall\|status` | Manages the [Kessl service](USER-GUIDE.md#the-kessl-service) (install and uninstall need an administrator terminal) |
@@ -48,7 +48,7 @@ Connect with one of:
 | Argument | Meaning |
 |---|---|
 | `<link>` | A share link (`kessl://…`), of a host that accepts it |
-| `--computer <name or id>` | A computer of your account, through the server |
+| `--computer <name or id>` | A computer of your account, or one shared with you (the person there accepts first), through the server |
 
 Options:
 

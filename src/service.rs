@@ -967,6 +967,7 @@ pub fn agent() -> Result<()> {
             files: kessl_host::FileAccess::Delegate(open_files),
             server,
             codes: Default::default(),
+            confirm: Some(confirm(config.view_only)),
         },
         events,
         stopped,
@@ -978,6 +979,69 @@ fn own_session() -> u32 {
     let mut session = 0;
     let _ = unsafe { windows::Win32::System::RemoteDesktop::ProcessIdToSessionId(std::process::id(), &mut session) };
     session
+}
+
+// ---------------------------------------------------------------------------------------------
+// Asking the signed-in user before another account connects
+
+/// Asks in a process of the user signed in at this session (`kessl ask`, as them): nobody signed
+/// in (the sign-in screen), or a locked screen that nobody unlocks in time, refuses.
+fn confirm(view_only: bool) -> kessl_host::Confirm {
+    kessl_host::Confirm::new(move |req: kessl_host::GuestRequest| async move {
+        let process = match spawn_question(&req, view_only) {
+            Ok(process) => process,
+            Err(e) => {
+                tracing::info!("{} refused: {e:#}", req.account.email);
+                return false;
+            }
+        };
+        let code = crate::confirm::wait(|| process.exit_code()).await;
+        if code.is_none() {
+            tracing::info!("nobody answered about {}", req.account.email);
+        }
+        code.is_some_and(crate::confirm::accepted)
+    })
+}
+
+/// A question's process, ended if still running when dropped. Its handle as a number: the
+/// question's future moves between threads.
+struct Question(isize);
+
+impl Question {
+    fn handle(&self) -> HANDLE {
+        HANDLE(self.0 as *mut _)
+    }
+
+    fn exit_code(&self) -> Option<u32> {
+        use windows::Win32::System::Threading::GetExitCodeProcess;
+        if unsafe { WaitForSingleObject(self.handle(), 0) } != WAIT_OBJECT_0 {
+            return None;
+        }
+        let mut code = 0u32;
+        unsafe { GetExitCodeProcess(self.handle(), &mut code) }.ok()?;
+        Some(code)
+    }
+}
+
+impl Drop for Question {
+    fn drop(&mut self) {
+        if self.exit_code().is_none() {
+            let _ = unsafe { windows::Win32::System::Threading::TerminateProcess(self.handle(), 1) };
+        }
+        drop(Owned(self.handle()));
+    }
+}
+
+fn spawn_question(req: &kessl_host::GuestRequest, view_only: bool) -> Result<Question> {
+    let mut token = HANDLE::default();
+    unsafe { windows::Win32::System::RemoteDesktop::WTSQueryUserToken(own_session(), &mut token) }
+        .map_err(|_| anyhow!("nobody is signed in to answer"))?;
+    let token = Owned(token);
+    let env = user_environment(token.0, &crate::confirm::environment(req, view_only))?;
+    let process = spawn_as(token.0, &std::env::current_exe()?, "ask", &[], Some(&env))?;
+    let question = Question(process.0.0 as isize);
+    std::mem::forget(process); // the question closes it
+    Ok(question)
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -27,6 +27,7 @@ fn main() -> anyhow::Result<()> {
             files: kessl_host::FileAccess::Here,
             server: None,
             codes: Default::default(),
+            confirm: None,
         },
     ))
 }

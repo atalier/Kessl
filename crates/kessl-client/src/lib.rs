@@ -81,8 +81,14 @@ pub fn run_with(mut cfg: ClientConfig, on_connected: impl FnOnce(&str), on_repor
         runtime.shutdown_timeout(Duration::from_millis(200));
     };
 
-    // through a server: route, direct attempts, then maybe the relay
-    let (welcome, control, relayed) = match events.recv_timeout(Duration::from_secs(30)) {
+    // through a server: route, direct attempts, then maybe the relay. Another account's
+    // computer answers the server only once the person there accepts (the server gives up
+    // after 45 s): the server says when it fails, this is for a host that never answers.
+    let wait = match cfg.target {
+        Target::Computer { .. } => Duration::from_secs(90),
+        _ => Duration::from_secs(30),
+    };
+    let (welcome, control, relayed) = match events.recv_timeout(wait) {
         Ok(UiEvent::Welcome { welcome, control, relayed }) => (welcome, control, relayed),
         Ok(UiEvent::Ended(res)) => {
             stop(runtime);

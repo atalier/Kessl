@@ -44,9 +44,10 @@ when I close this window** to quit when the window closes.
 
 ## Ways to connect
 
-Through a server, **only your own computers connect**: those signed in to the same account.
-Nothing a stranger could copy, such as a link, opens your computer through a server. A share
-link on your own network is something you turn on.
+Through a server, **your own computers connect**: those signed in to the same account. Other
+people connect only if you put their account on your computer's list, and only once someone at
+your computer's screen accepts. Nothing a stranger could copy, such as a link, opens your
+computer through a server. A share link on your own network is something you turn on.
 
 ### Your computers
 
@@ -58,6 +59,23 @@ connect to them from anywhere, with no port to open on either side.
 
 You can sign a computer out from the server's web page at any time (a lost laptop, say), and
 an administrator can too.
+
+### Letting someone else connect
+
+On the server's web page, open one of your computers and add the email of the person's account
+on the same server under **Shared with**. Their Kessl then lists that computer under
+**Shared with you**.
+
+Each time they connect, a question appears on your computer's screen with their name, email
+and computer. Only **Yes** lets them in. **No**, closing the question, or no answer within 30
+seconds refuses them. Nobody is there to answer when the screen is locked, or when nobody is
+signed in (the Kessl service at the sign-in screen), so they are refused then too. Your own
+computers never get the question.
+
+- **Remove** takes them off the list: they can no longer connect. A session already started goes
+  on until it ends.
+- Hosts must run this version of Kessl or a later one. Older versions cannot ask, so the server
+  sends them only their own account's computers. Linux hosts cannot ask yet either.
 
 ### Share link
 
@@ -79,7 +97,7 @@ password. Clicking it (in a chat, an email) opens Kessl and connects.
 ## Unattended access
 
 To reach a computer while nobody is in front of it, use one of these. Both let your computers
-in, never a link.
+in, never a link. Other accounts need someone at the screen to accept them.
 
 | Option | Starts | Reaches the sign-in screen, UAC prompts and admin windows |
 |---|---|---|

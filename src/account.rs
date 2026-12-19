@@ -188,13 +188,14 @@ fn token(account: &Account) -> Result<String> {
     account.token().context("cannot read the app token (saved by another Windows user?): sign in again")
 }
 
+/// The account's computers, then those other accounts let it connect to (with their `owner`).
 pub fn computers(account: &Account) -> Result<Vec<Computer>> {
     let res = agent()
         .get(format!("{}{}/computers", account.server, api::API))
         .header("Authorization", format!("Bearer {}", token(account)?))
         .call();
     match answer::<Computers>(res, &account.server)? {
-        Ok(list) => Ok(list.computers),
+        Ok(list) => Ok(list.computers.into_iter().chain(list.shared).collect()),
         Err(e) if e == api::UNAUTHORIZED => Err(SignedOut.into()),
         Err(e) => bail!("server error: {e}"),
     }

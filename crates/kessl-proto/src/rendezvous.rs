@@ -14,6 +14,12 @@
 //! Only accounts connect through the server: a guest without one ([`AppMsg::Guest`], from
 //! versions that had share links and one-time codes through the server) is refused.
 //!
+//! A computer's owner connects at once. Another account on its allow list (kept by the server)
+//! only reaches it once the person at the host's screen accepts: the host gets
+//! [`ServerMsg::Incoming`] with the guest's `account`, answers [`AppMsg::Answer`], and only then
+//! does the guest get its route. The server sends such guests only to hosts that said they ask
+//! ([`AppMsg::Host`] `confirm`): older hosts would let them in unasked.
+//!
 //! Messages: a u32 big-endian length, then JSON, on one bidirectional stream opened by the app.
 
 use crate::server::UserInfo;
@@ -52,7 +58,15 @@ pub enum AppMsg {
         local: Vec<SocketAddr>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         share: Option<String>,
+        /// The host asks the person at its screen before letting in another account
+        /// ([`ServerMsg::Incoming`] with an `account`). False from older hosts: only the owner
+        /// is sent to them.
+        #[serde(default)]
+        confirm: bool,
     },
+    /// From a host: the answer of the person at its screen to an [`ServerMsg::Incoming`] with
+    /// an `account` (false as well when nobody answered).
+    Answer { session: u64, accept: bool },
     /// From older hosts: the ids of their one-time codes, to route guests holding them.
     /// Ignored (servers say `ServerInfo::codes` false, but an older host may go by what it
     /// saved): kept so that it still parses.
@@ -103,8 +117,21 @@ pub enum ServerMsg {
     Welcome { computer_id: i64, user: UserInfo, public: SocketAddr },
     /// The last request failed (the connection stays usable unless it was Hello).
     Error { message: String },
-    /// To a host: a guest is coming; accept `token` once.
-    Incoming { session: u64, token: String, guest: String, candidates: Vec<SocketAddr> },
+    /// To a host: a guest is coming; accept `token` once. `guest`: the guest's computer name.
+    /// `account`: the guest's account when it is not the host's own: the host accepts `token`
+    /// only if the person at its screen agrees, and answers [`AppMsg::Answer`] either way (the
+    /// guest gets its route only then).
+    Incoming {
+        session: u64,
+        token: String,
+        guest: String,
+        candidates: Vec<SocketAddr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<UserInfo>,
+    },
+    /// To a host: the guest of a session waiting for an [`AppMsg::Answer`] gave up (or nobody
+    /// answered in time): stop asking. Only sent to hosts that ask (`confirm`).
+    Cancelled { session: u64 },
     /// To a guest: where its host is.
     Route { session: u64, token: String, fingerprint: String, host_name: String, candidates: Vec<SocketAddr> },
     /// To both: the relay port of a session (on the rendezvous address) and the token to bind with.
@@ -177,9 +204,27 @@ mod tests {
     fn guest_and_share() {
         // hosts of older apps do not send a share id
         let old: AppMsg = serde_json::from_str(r#"{"type":"host","fingerprint":"f","local":[]}"#).unwrap();
-        assert_eq!(old, AppMsg::Host { fingerprint: "f".into(), local: vec![], share: None });
+        assert_eq!(old, AppMsg::Host { fingerprint: "f".into(), local: vec![], share: None, confirm: false });
         let msg = AppMsg::Guest { share: "abc".into(), local: vec![], version: 3, app: None };
         assert_eq!(serde_json::from_slice::<AppMsg>(&encode(&msg)[4..]).unwrap(), msg);
+    }
+
+    #[test]
+    fn incoming_of_another_account() {
+        // the owner's guests: no account, as older hosts read it
+        let own = ServerMsg::Incoming { session: 1, token: "t".into(), guest: "g".into(), candidates: vec![], account: None };
+        let json = std::str::from_utf8(&encode(&own)[4..]).unwrap().to_string();
+        assert!(!json.contains("account"));
+        let other = ServerMsg::Incoming {
+            session: 2,
+            token: "t".into(),
+            guest: "g".into(),
+            candidates: vec![],
+            account: Some(UserInfo { email: "b@example.org".into(), name: "B".into() }),
+        };
+        assert_eq!(serde_json::from_slice::<ServerMsg>(&encode(&other)[4..]).unwrap(), other);
+        let answer = AppMsg::Answer { session: 2, accept: true };
+        assert_eq!(serde_json::from_slice::<AppMsg>(&encode(&answer)[4..]).unwrap(), answer);
     }
 
     #[test]

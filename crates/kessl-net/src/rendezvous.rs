@@ -270,8 +270,46 @@ pub enum HostLink {
     Online { email: String, public: SocketAddr },
     /// Not reachable through the server (retrying, unless signed out).
     Offline { reason: String, retrying: bool },
-    /// A guest is on its way.
-    Incoming { guest: String },
+    /// A guest is on its way: `guest`, its computer's name; `account`, when it is not this
+    /// computer's own account (the person at the screen accepted it).
+    Incoming { guest: String, account: Option<UserInfo> },
+}
+
+/// Another account asks to connect: the host asks the person at its screen.
+#[derive(Debug, Clone)]
+pub struct GuestRequest {
+    pub session: u64,
+    /// The guest's computer.
+    pub computer: String,
+    pub account: UserInfo,
+}
+
+/// Asks the person at the host's screen whether a guest of another account may connect: true
+/// if they accept. Resolves false when nobody answers (it should not take more than 30 s: the
+/// server gives up waiting soon after). Dropped when the guest gives up: stop asking then.
+#[derive(Clone)]
+pub struct Confirm(Arc<dyn Fn(GuestRequest) -> Answer + Send + Sync>);
+
+/// The answer of the person at the screen, on its way.
+type Answer = std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>;
+
+impl Confirm {
+    pub fn new<F>(ask: impl Fn(GuestRequest) -> F + Send + Sync + 'static) -> Self
+    where
+        F: std::future::Future<Output = bool> + Send + 'static,
+    {
+        Self(Arc::new(move |req| Box::pin(ask(req))))
+    }
+
+    fn ask(&self, req: GuestRequest) -> impl std::future::Future<Output = bool> + Send + 'static {
+        (self.0)(req)
+    }
+}
+
+impl std::fmt::Debug for Confirm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Confirm")
+    }
 }
 
 /// A host's registration with a server.
@@ -285,6 +323,19 @@ pub struct HostRegistration {
     /// Relayed sessions' bindings, claimed when their guest connects.
     pub relays: Arc<RelayBinds>,
     pub events: Arc<dyn Fn(HostLink) + Send + Sync>,
+    /// How the host asks before letting in other accounts. None: it cannot ask, and the server
+    /// sends it only its own account's guests.
+    pub confirm: Option<Confirm>,
+}
+
+/// A guest of another account, once the person at the screen answered.
+struct Answered {
+    session: u64,
+    accept: bool,
+    token: String,
+    computer: String,
+    account: UserInfo,
+    candidates: Vec<SocketAddr>,
 }
 
 /// Keeps the host registered with the server (reconnecting) until the task is dropped.
@@ -310,20 +361,67 @@ pub async fn host_loop(endpoint: Endpoint, raw: RawSender, reg: HostRegistration
 }
 
 async fn host_session(endpoint: &Endpoint, raw: &RawSender, reg: &HostRegistration) -> anyhow::Error {
-    let HostRegistration { server, app_token, fingerprint, tokens, relays, events } = reg;
+    let HostRegistration { server, app_token, fingerprint, tokens, relays, events, confirm } = reg;
     let result: Result<()> = async {
         let addr = resolve(server).await?;
         let mut rdv = Rendezvous::connect(endpoint, addr, &server.fingerprint, app_token).await?;
         let local = local_candidates(endpoint.local_addr()?.port());
-        rdv.send(&AppMsg::Host { fingerprint: fingerprint.clone(), local, share: None }).await?;
+        let host = AppMsg::Host { fingerprint: fingerprint.clone(), local, share: None, confirm: confirm.is_some() };
+        rdv.send(&host).await?;
         tracing::info!("shared through {} as {} (public address {})", server.rendezvous_host, rdv.user.email, rdv.public);
         events(HostLink::Online { email: rdv.user.email.clone(), public: rdv.public });
-        while let Some(msg) = rdv.recv().await {
+        // guests of other accounts being asked about (dropping a task stops asking)
+        let mut asking: std::collections::HashMap<u64, AbortOnDrop> = Default::default();
+        let (answered_tx, mut answered) = mpsc::unbounded_channel::<Answered>();
+        loop {
+            let msg = tokio::select! {
+                msg = rdv.recv() => match msg {
+                    Some(msg) => msg,
+                    None => break,
+                },
+                Some(a) = answered.recv() => {
+                    if asking.remove(&a.session).is_none() {
+                        continue; // cancelled meanwhile
+                    }
+                    if a.accept {
+                        tracing::info!("{} ({}) accepted, on {} (session {})", a.account.email, a.account.name, a.computer, a.session);
+                        // before the answer: the guest connects as soon as it has its route
+                        tokens.insert(a.token);
+                        events(HostLink::Incoming { guest: a.computer, account: Some(a.account) });
+                        tokio::spawn(punch(raw.clone(), a.candidates));
+                    } else {
+                        tracing::info!("{} refused (session {})", a.account.email, a.session);
+                    }
+                    rdv.send(&AppMsg::Answer { session: a.session, accept: a.accept }).await?;
+                    continue;
+                }
+            };
             match msg {
-                ServerMsg::Incoming { session, token, guest, candidates } => {
+                ServerMsg::Incoming { session, token, guest, candidates, account: Some(account) } => {
+                    let Some(confirm) = confirm else {
+                        // the server does not send these to hosts that cannot ask
+                        tracing::warn!("{} asks to connect, but this host cannot ask: refused", account.email);
+                        rdv.send(&AppMsg::Answer { session, accept: false }).await?;
+                        continue;
+                    };
+                    tracing::info!("{} ({}) asks to connect from {guest} (session {session})", account.email, account.name);
+                    let ask = confirm.ask(GuestRequest { session, computer: guest.clone(), account: account.clone() });
+                    let tx = answered_tx.clone();
+                    let task = tokio::spawn(async move {
+                        let accept = ask.await;
+                        let _ = tx.send(Answered { session, accept, token, computer: guest, account, candidates });
+                    });
+                    asking.insert(session, AbortOnDrop(task.abort_handle()));
+                }
+                ServerMsg::Cancelled { session } => {
+                    if asking.remove(&session).is_some() {
+                        tracing::info!("session {session}: the guest gave up");
+                    }
+                }
+                ServerMsg::Incoming { session, token, guest, candidates, account: None } => {
                     tracing::info!("{guest} is coming (session {session}, from {candidates:?})");
                     tokens.insert(token);
-                    events(HostLink::Incoming { guest });
+                    events(HostLink::Incoming { guest, account: None });
                     tokio::spawn(punch(raw.clone(), candidates));
                 }
                 ServerMsg::Relay { session, port, bind } => {

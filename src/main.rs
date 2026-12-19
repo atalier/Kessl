@@ -15,6 +15,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod account;
+mod confirm;
 mod console;
 mod launcher;
 mod protocol;
@@ -148,6 +149,10 @@ enum Command {
         #[arg(long)]
         check: bool,
     },
+    /// Asks the person at the screen whether another account may connect (started by the host,
+    /// which kills it when nobody answers in time).
+    #[command(hide = true)]
+    Ask,
     /// The launcher in the notification area: what Windows starts at sign-in when the launcher's
     /// "Start Kessl when I sign in to Windows" is on. It hosts if "Host when Kessl starts" is on.
     #[command(hide = true)]
@@ -273,13 +278,14 @@ fn main() -> Result<()> {
         Some(Command::Service { action: ServiceAction::Run }) => "service",
         Some(Command::Service { action: ServiceAction::Agent }) => "service-host",
         Some(Command::Service { action: ServiceAction::Files }) => "service-files",
+        Some(Command::Ask) => "ask",
         Some(Command::Service { .. }) => "service-setup",
         Some(_) => "account",
     };
     if let Some(Command::Service { action: action @ (ServiceAction::Run | ServiceAction::Agent) }) = &cli.command {
         // no terminal, no user profile: logs next to the service's identity
         init_logging(Some(service::log_file(matches!(action, ServiceAction::Agent))));
-    } else if mode == "service-files" {
+    } else if mode == "service-files" || mode == "ask" {
         // no terminal: in the user's profile
         init_logging(Some(log_file(mode)));
     } else {
@@ -296,6 +302,7 @@ fn main() -> Result<()> {
     };
     match command {
         Command::Background { host } => launcher::run(None, launcher::Start::Background { host }),
+        Command::Ask => confirm::dialog(),
         Command::Update { check } => {
             let Some(available) = update::check()? else {
                 println!("Kessl {VERSION} is up to date.");
@@ -345,6 +352,7 @@ fn main() -> Result<()> {
                 files: kessl_host::FileAccess::Here,
                 server,
                 codes: Default::default(),
+                confirm: Some(confirm::here(view_only)),
             }));
             if let Err(e) = &hosted {
                 report::failure("Hosting stopped with an error", e);
@@ -456,7 +464,11 @@ fn main() -> Result<()> {
             for c in account::computers(&acc)? {
                 let this = if c.id == acc.computer_id { " (this computer)" } else { "" };
                 let state = if c.online { "shared" } else { "offline" };
-                println!("  {:>4}  {:<24} {state}{this}", c.id, c.name);
+                let owner = match &c.owner {
+                    Some(o) => format!(" (shared by {} <{}>: they accept each session)", o.name, o.email),
+                    None => String::new(),
+                };
+                println!("  {:>4}  {:<24} {state}{this}{owner}", c.id, c.name);
             }
             Ok(())
         }
@@ -567,9 +579,12 @@ fn computer_target(name: &str) -> Result<kessl_client::Target> {
         .iter()
         .find(|c| c.id.to_string() == name)
         .or_else(|| computers.iter().find(|c| c.name.eq_ignore_ascii_case(name)))
-        .ok_or_else(|| anyhow::anyhow!("no computer {name} in your account (kessl-cli computers)"))?;
+        .ok_or_else(|| anyhow::anyhow!("no computer {name} you can connect to (kessl-cli computers)"))?;
     if !found.online {
         anyhow::bail!("{} is not shared right now", found.name);
+    }
+    if let Some(owner) = &found.owner {
+        println!("Waiting for the person at {} ({}'s computer) to accept…", found.name, owner.name);
     }
     let (server, token) = account::server_account(&acc)?;
     Ok(kessl_client::Target::Computer { server, token, computer_id: found.id })
