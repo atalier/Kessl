@@ -115,6 +115,8 @@ pub struct Store {
     /// Host (for the account's computers) as soon as the launcher starts. Missing (older
     /// versions, where starting at sign-in meant hosting): as "start at sign-in" is.
     pub host_at_start: Option<bool>,
+    /// The releases the launcher and `kessl-cli update` offer.
+    pub update_channel: crate::update::Channel,
 }
 
 const MAX_RECENT: usize = 20;

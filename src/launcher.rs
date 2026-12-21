@@ -8,6 +8,7 @@
 use crate::account;
 use crate::service;
 use crate::store::{self, Account, Settings, Store};
+use crate::update::Channel;
 use anyhow::Result;
 use kessl_net::rendezvous::HostLink;
 use kessl_proto::link::ShareLink;
@@ -123,11 +124,18 @@ impl Default for ServiceUi {
 #[derive(Default)]
 struct UpdateUi {
     available: Option<crate::update::Available>,
-    checked: Option<Instant>,
+    /// The last check, and the channel it was on.
+    checked: Option<(Instant, Channel)>,
     checking: bool,
+    /// Why the last check failed.
+    check_error: Option<String>,
     /// Downloading and starting the installer.
     installing: bool,
     error: Option<String>,
+    /// Setting the service's channel (Windows asks for administrator rights), and why that
+    /// failed.
+    service_changing: bool,
+    service_error: Option<String>,
 }
 
 /// Asks the service's host how it is, and works out whether its link is this user's (and
@@ -751,31 +759,38 @@ impl Launcher {
             crate::update::register_restart(remote);
             self.restart_as = Some(remote);
         }
-        self.check_update(ctx);
+        self.check_update(ctx, false);
     }
 
-    /// Looks for a newer version at start, then twice a day.
-    fn check_update(&self, ctx: &egui::Context) {
+    /// Looks for a newer version at start, then twice a day, on the user's channel; again when
+    /// the channel changes, or `now`.
+    fn check_update(&self, ctx: &egui::Context, now: bool) {
+        let channel = self.store.update_channel;
         let mut u = self.update.lock().unwrap();
-        if u.checking || u.installing || u.checked.is_some_and(|t| t.elapsed() < crate::update::CHECK_EVERY) {
+        let recent = u.checked.is_some_and(|(t, c)| c == channel && t.elapsed() < crate::update::CHECK_EVERY);
+        if u.checking || u.installing || (recent && !now) {
             return;
         }
         u.checking = true;
         let state = self.update.clone();
         let ctx = ctx.clone();
         let _ = std::thread::Builder::new().name("kessl-update".into()).spawn(move || {
-            let found = crate::update::check();
+            let found = crate::update::check(channel);
             let mut u = state.lock().unwrap();
             u.checking = false;
-            u.checked = Some(Instant::now());
+            u.checked = Some((Instant::now(), channel));
             match found {
                 Ok(available) => {
                     if let Some(a) = &available {
-                        tracing::info!("Kessl {} is available", a.version);
+                        tracing::info!("Kessl {} is available ({} channel)", a.label(), channel.name());
                     }
                     u.available = available;
+                    u.check_error = None;
                 }
-                Err(e) => tracing::info!("cannot check for updates: {e:#}"),
+                Err(e) => {
+                    tracing::info!("cannot check for updates: {e:#}");
+                    u.check_error = Some(format!("{e:#}"));
+                }
             }
             ctx.request_repaint();
         });
@@ -790,7 +805,7 @@ impl Launcher {
         ui.add_space(12.0);
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(format!("Kessl {} is available.", available.version));
+                ui.label(format!("Kessl {} is available.", available.label()));
                 if installing {
                     ui.spinner();
                     ui.label(RichText::new("Downloading…").color(style::MUTED));
@@ -799,7 +814,7 @@ impl Launcher {
                         self.install_update(ctx, available.clone());
                     }
                 } else if ui.button("Download").clicked()
-                    && let Err(e) = account::open_browser(crate::update::DOWNLOAD_PAGE)
+                    && let Err(e) = account::open_browser(&available.page)
                 {
                     self.update.lock().unwrap().error = Some(format!("{e:#}"));
                 }
@@ -807,6 +822,111 @@ impl Launcher {
             if let Some(e) = error {
                 ui.label(RichText::new(e).size(12.0).color(style::DANGER));
             }
+        });
+    }
+
+    /// The channel, and a check now (Settings). The banner above the tabs offers what it finds.
+    fn updates_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        section(ui, "UPDATES");
+        let mut channel = self.store.update_channel;
+        ui.horizontal(|ui| {
+            ui.label("Channel");
+            ui.radio_value(&mut channel, Channel::Stable, "Stable");
+            ui.radio_value(&mut channel, Channel::Canary, "Canary");
+        });
+        if channel != self.store.update_channel {
+            self.store.update_channel = channel;
+            self.save_settings();
+            self.update.lock().unwrap().available = None;
+            self.check_update(ctx, true);
+        }
+        match channel {
+            Channel::Stable => hint(ui, "The releases."),
+            Channel::Canary => hint(ui, "The pre-releases too: changes sooner, but less tested."),
+        }
+        if channel == Channel::Stable && crate::VERSION.contains('-') {
+            hint(ui, "This is a pre-release: you keep it until a release is newer.");
+        }
+        let (checking, checked, error, available) = {
+            let u = self.update.lock().unwrap();
+            (u.checking, u.checked, u.check_error.clone(), u.available.clone())
+        };
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui.add_enabled(!checking, egui::Button::new("Check for updates")).clicked() {
+                self.check_update(ctx, true);
+            }
+            if checking {
+                ui.spinner();
+                ui.label(RichText::new("Checking…").color(style::MUTED));
+            } else if let Some(a) = &available {
+                ui.label(format!("Kessl {} is available.", a.label()));
+            } else if error.is_none()
+                && let Some((t, _)) = checked
+            {
+                let when = ago(store::now().saturating_sub(t.elapsed().as_secs()));
+                ui.label(RichText::new(format!("Up to date · checked {when}")).color(style::MUTED));
+            }
+        });
+        if let Some(e) = error.filter(|_| !checking) {
+            ui.label(RichText::new(format!("Cannot check for updates: {e}")).size(12.0).color(style::DANGER));
+        }
+        self.service_channel_ui(ui, ctx);
+    }
+
+    /// The channel the service installs updates from, when it differs (Settings).
+    fn service_channel_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if !self.service_installed() {
+            return;
+        }
+        let ours = self.store.update_channel;
+        let theirs = match &self.service.lock().unwrap().status {
+            Some(Ok(s)) => Some(s.update_channel),
+            _ => None,
+        };
+        let (changing, error) = {
+            let u = self.update.lock().unwrap();
+            (u.service_changing, u.service_error.clone())
+        };
+        ui.add_space(4.0);
+        match theirs {
+            Some(c) if c == ours => hint(ui, "The Kessl service installs updates by itself, from the same channel."),
+            Some(c) => {
+                hint(ui, &format!("The Kessl service installs updates by itself, from the {} channel.", c.name()));
+                ui.horizontal(|ui| {
+                    let button = egui::Button::new(format!("Use {} for the service too", ours.name()));
+                    if ui.add_enabled(!changing, button).on_hover_text("Windows asks for administrator rights").clicked() {
+                        self.set_service_channel(ctx, ours);
+                    }
+                    if changing {
+                        ui.spinner();
+                    }
+                });
+            }
+            None => hint(ui, "The Kessl service installs updates by itself."),
+        }
+        if let Some(e) = error {
+            ui.label(RichText::new(e).size(12.0).color(style::DANGER));
+        }
+    }
+
+    fn set_service_channel(&self, ctx: &egui::Context, channel: Channel) {
+        {
+            let mut u = self.update.lock().unwrap();
+            u.service_changing = true;
+            u.service_error = None;
+        }
+        let state = self.update.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            // the service's status shows the new channel at its next poll
+            let result = service::run_elevated(&format!("service channel {}", channel.id()));
+            let mut u = state.lock().unwrap();
+            u.service_changing = false;
+            if let Err(e) = result {
+                u.service_error = Some(format!("Cannot change the service's channel: {e:#}"));
+            }
+            ctx.request_repaint();
         });
     }
 
@@ -1205,6 +1325,7 @@ impl Launcher {
         ui.add_space(6.0);
         self.service_setting_ui(ui, ctx);
         self.app_ui(ui);
+        self.updates_ui(ui, ctx);
         self.reports_ui(ui);
     }
 

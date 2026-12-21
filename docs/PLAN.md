@@ -149,7 +149,8 @@ server:
   control.
 - Unattended access: at sign-in, or as a service from Windows startup.
 - Launcher, notification area icon, overlay menu, immersive mode, metrics.
-- Windows installer with automatic updates; Android TV app; Linux host (in development).
+- Windows installer with automatic updates, on a Stable or Canary (pre-releases) channel; Android
+  TV app; Linux host (in development).
 
 ## Roadmap
 
