@@ -1351,7 +1351,12 @@ pub fn ask(request: &Request) -> Result<Reply> {
     line.push(b'\n');
     pipe.write_all(&line)?;
     let mut answer = String::new();
-    std::io::BufReader::new(pipe).read_line(&mut answer)?;
+    // an older service closes the pipe on a request it does not know
+    let read = std::io::BufReader::new(pipe).read_line(&mut answer);
+    if matches!(read, Ok(0)) || read.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe) {
+        bail!("the Kessl service did not answer: it may run an older version of Kessl, update it");
+    }
+    read?;
     serde_json::from_str(answer.trim()).context("unexpected answer from the service's host")
 }
 
