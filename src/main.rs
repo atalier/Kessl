@@ -156,6 +156,9 @@ enum Command {
         /// Only say whether there is one.
         #[arg(long)]
         check: bool,
+        /// The releases to update to from now on: stable, or canary (pre-releases too).
+        #[arg(long, value_enum)]
+        channel: Option<update::Channel>,
     },
     /// Asks the person at the screen whether another account may connect (started by the host,
     /// which kills it when nobody answers in time).
@@ -199,6 +202,12 @@ enum ServiceAction {
     /// A one-time code from the service's host, for one person on this network (only for the
     /// user at this computer's screen).
     Code,
+    /// The releases the service updates this computer to by itself; with a channel, sets it
+    /// (administrator).
+    Channel {
+        #[arg(value_enum)]
+        channel: Option<update::Channel>,
+    },
     /// Start the service if it is installed (the installer runs this after an update).
     #[command(hide = true)]
     Start,
@@ -314,17 +323,25 @@ fn main() -> Result<()> {
     match command {
         Command::Background { host } => launcher::run(None, launcher::Start::Background { host }),
         Command::Ask => confirm::dialog(),
-        Command::Update { check } => {
-            let Some(available) = update::check()? else {
-                println!("Kessl {VERSION} is up to date.");
+        Command::Update { check, channel } => {
+            let mut store = store::Store::load();
+            if let Some(channel) = channel
+                && channel != store.update_channel
+            {
+                store.update_channel = channel;
+                store.save()?;
+            }
+            let channel = store.update_channel;
+            let Some(available) = update::check(channel)? else {
+                println!("Kessl {VERSION} is up to date ({} channel).", channel.name());
                 return Ok(());
             };
-            println!("Kessl {} is available (this is {VERSION}).", available.version);
+            println!("Kessl {} is available (this is {VERSION}; {} channel).", available.label(), channel.name());
             if check {
                 return Ok(());
             }
             if !update::installed_by_msi() {
-                println!("This copy was not installed with the installer: download the new one from {}", update::DOWNLOAD_PAGE);
+                println!("This copy was not installed with the installer: download the new one from {}", available.page);
                 return Ok(());
             }
             let msi = update::download(&available)?;
@@ -525,6 +542,23 @@ fn main() -> Result<()> {
                 Ok(())
             }
             ServiceAction::Start => service::start_if_installed(),
+            ServiceAction::Channel { channel: Some(channel) } => {
+                service::set_update_channel(channel)?;
+                println!("The Kessl service now updates this computer from the {} channel.", channel.name());
+                Ok(())
+            }
+            ServiceAction::Channel { channel: None } => {
+                if service::state() == service::State::NotInstalled {
+                    anyhow::bail!("the Kessl service is not installed");
+                }
+                // its settings are for administrators: everyone else asks its host
+                let channel = match service::ask(&service::Request::Status) {
+                    Ok(service::Reply::Status(status)) => status.update_channel,
+                    _ => service::read_update_channel()?,
+                };
+                println!("The Kessl service updates this computer from the {} channel.", channel.name());
+                Ok(())
+            }
             ServiceAction::Code => match service::ask(&service::Request::Code) {
                 Ok(service::Reply::Code(code)) => {
                     println!(

@@ -2407,6 +2407,7 @@ dependencies = [
  "kessl-proto",
  "kessl-ui",
  "ring",
+ "semver",
  "sentry",
  "serde",
  "serde_json",

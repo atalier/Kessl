@@ -63,6 +63,9 @@ pub struct ServiceConfig {
     /// The install allowed services to send Ctrl+Alt+Del (a Windows policy): the uninstall
     /// puts it back.
     pub sas_policy_set: bool,
+    /// The releases it updates this computer to: the installing user's, or `service channel`.
+    /// Missing (older versions): stable.
+    pub update_channel: crate::update::Channel,
 }
 
 impl ServiceConfig {
@@ -81,6 +84,33 @@ pub fn install_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
         .join("kessl")
+}
+
+/// The channel the service updates this computer from ([`crate::update::service_loop`]).
+pub fn update_channel() -> crate::update::Channel {
+    ServiceConfig::load(&data_dir()).update_channel
+}
+
+/// [`update_channel`], failing when the settings cannot be read (not an administrator).
+pub fn read_update_channel() -> Result<crate::update::Channel> {
+    let path = data_dir().join(CONFIG);
+    let bytes = std::fs::read(&path).with_context(|| format!("cannot read {} (administrators only)", path.display()))?;
+    Ok(serde_json::from_slice::<ServiceConfig>(&bytes).context("the service settings are not valid")?.update_channel)
+}
+
+/// Sets the channel the service updates this computer from (administrator): taken at its next
+/// check.
+pub fn set_update_channel(channel: crate::update::Channel) -> Result<()> {
+    need_admin()?;
+    if state() == State::NotInstalled {
+        bail!("the Kessl service is not installed");
+    }
+    let dir = data_dir();
+    let mut config = ServiceConfig::load(&dir);
+    config.update_channel = channel;
+    config.save(&dir)?;
+    tracing::info!("the service now updates from the {} channel", channel.name());
+    Ok(())
 }
 
 /// The service's identity, settings and logs: next to its program, readable by administrators
@@ -177,10 +207,11 @@ fn need_admin() -> Result<()> {
 pub fn install(from: &Path, view_only: bool, no_server: bool, share_link: bool) -> Result<()> {
     need_admin()?;
     // the account, before anything changes: a service nobody can reach is not worth installing
+    let store = Store::load_from(from);
     let account = if no_server {
         None
     } else {
-        match Store::load_from(from).account {
+        match store.account {
             Some(acc) => match acc.for_machine() {
                 Some(machine) => Some(machine),
                 None => {
@@ -236,7 +267,13 @@ pub fn install(from: &Path, view_only: bool, no_server: bool, share_link: bool) 
     if share_link {
         tracing::warn!("the service accepts the share link: anyone holding it can control this computer");
     }
-    let mut config = ServiceConfig { view_only, share_link, sas_policy_set: previous.sas_policy_set, account };
+    let mut config = ServiceConfig {
+        view_only,
+        share_link,
+        sas_policy_set: previous.sas_policy_set,
+        account,
+        update_channel: store.update_channel,
+    };
     if !config.sas_policy_set {
         config.sas_policy_set = allow_service_sas();
     }
@@ -1196,6 +1233,9 @@ pub struct AgentStatus {
     /// Sharing through the server: (ok, text).
     pub server: Option<(bool, String)>,
     pub guests: Vec<String>,
+    /// The channel the service updates from. Missing (older versions): stable.
+    #[serde(default)]
+    pub update_channel: crate::update::Channel,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1305,7 +1345,12 @@ async fn answer(
         Reply::Refused("only the user at this computer's screen may ask the Kessl service".into())
     } else {
         match serde_json::from_str::<Request>(line.trim())? {
-            Request::Status => Reply::Status(status.lock().unwrap().clone()),
+            Request::Status => {
+                let mut status = status.lock().unwrap().clone();
+                // read now: `service channel` changes it while the host runs
+                status.update_channel = update_channel();
+                Reply::Status(status)
+            }
             Request::Code => {
                 tracing::info!("one-time code made for the user at the screen");
                 Reply::Code(codes.create())

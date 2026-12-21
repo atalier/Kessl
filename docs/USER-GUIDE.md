@@ -248,11 +248,25 @@ the VM's emulated display, at a lower resolution.
 
 ## Updates
 
-Kessl looks for a new version when it starts and twice a day. Installed with the `.msi`, the
-launcher shows **Update**: it downloads the new installer, checks it, and installs it (Windows
-asks for administrator rights). Kessl restarts and goes on sharing if it was. The service
-installs updates by itself, so a computer reached unattended stays up to date. Kessl run from
-the `.zip` only tells you a new version exists.
+Kessl looks for a new version when it starts and twice a day; **Check for updates** (Settings,
+under **Updates**) looks now. Installed with the `.msi`, the launcher then shows **Update**: it
+downloads the new installer, checks it, and installs it (Windows asks for administrator
+rights). Kessl restarts and goes on sharing if it was. Kessl run from the `.zip` shows
+**Download** instead, which opens the release's page.
+
+**Channel** (Settings, under **Updates**, or `kessl-cli update --channel`):
+
+- **Stable**, the default: the releases.
+- **Canary**: the pre-releases too, as soon as they are out. They bring changes sooner but are
+  less tested.
+
+Kessl only offers a newer version. Back on **Stable** from a pre-release, you keep it until a
+release is newer (the pre-releases of 0.3.0 come before 0.3.0).
+
+The Kessl service installs updates by itself, so a computer reached unattended stays up to date.
+It uses the channel of the user who installed it. Settings shows when that channel differs from
+yours: **Use Canary for the service too** changes it (Windows asks for administrator rights), as
+does `kessl-cli service channel canary` in an administrator terminal.
 
 ## Privacy: crash and connection reports
 

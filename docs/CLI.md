@@ -22,8 +22,8 @@ shows the version and the commit it was built from.
 | `logout` | Signs this computer out of its server |
 | `computers` | Lists the computers of your account, and those other accounts share with you |
 | `reports [on\|off]` | Shows, or turns on or off, crash and connection reports |
-| `update [--check]` | Installs a newer Kessl (Windows asks for administrator rights); `--check` only tells |
-| `service install\|uninstall\|status\|code` | Manages the [Kessl service](USER-GUIDE.md#the-kessl-service) (install and uninstall need an administrator terminal); `code` gets a one-time code from it, for the user at the screen |
+| `update [--check] [--channel stable\|canary]` | Installs a newer Kessl (Windows asks for administrator rights); `--check` only tells. `--channel` chooses the releases from now on: `stable` (the default) or `canary` (the pre-releases too) |
+| `service install\|uninstall\|status\|code\|channel` | Manages the [Kessl service](USER-GUIDE.md#the-kessl-service) (install and uninstall need an administrator terminal); `code` gets a one-time code from it, for the user at the screen; `channel [stable\|canary]` shows or sets the [channel](USER-GUIDE.md#updates) of the updates it installs (setting it needs an administrator terminal) |
 
 ## `kessl-cli host`
 
@@ -101,6 +101,7 @@ kessl-cli service install --view-only
 | `KESSL_NO_BROWSER=1` | Do not open the browser when signing in: print the address instead |
 | `KESSL_FORCE_RELAY=1` | Guest: skip direct connections and always use the relay (testing) |
 | `KESSL_UPDATE_URL` | Another update manifest (testing); `off` turns update checks off |
+| `KESSL_UPDATE_RELEASES_URL` | Another list of releases, for the Canary channel (testing) |
 | `KESSL_ENCODER=nvenc\|mf` | Host: force the NVIDIA (NVENC) or Media Foundation encoder (troubleshooting) |
 | `KESSL_MF_DYNAMIC_BITRATE=1` | Host: change the bitrate of a Media Foundation encoder in place instead of recreating it (for encoders known to honour it; Intel Quick Sync does not) |
 | `KESSL_TEST_NOISE=1` | Host with `--test-pattern`: add a noise band, to load the encoder in network tests |

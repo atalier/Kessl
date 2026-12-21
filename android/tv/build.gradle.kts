@@ -1,9 +1,13 @@
-// The release version, from CI (-Pkessl.version=1.2.3): versionName, and a versionCode that
-// grows with it (1.2.3 -> 1002003), since Android only updates to a higher versionCode.
+// The release version, from CI (-Pkessl.version=1.2.3, or 1.2.3-canary.4 for a pre-release):
+// versionName, and a versionCode that grows with it, since Android only updates to a version
+// code at least as high: 1.2.3 -> 100200399, its pre-releases below it (1.2.3-canary.4 ->
+// 100200304, numbers up to 98), after 1.2.2's. Up to version 21 (Int).
 val releaseVersion: String? = providers.gradleProperty("kessl.version").orNull
 fun versionCodeOf(v: String): Int {
-    val (major, minor, patch) = v.split(".").map { it.toInt() }
-    return major * 1_000_000 + minor * 1_000 + patch
+    val (major, minor, patch) = v.substringBefore('+').substringBefore('-').split(".").map { it.toInt() }
+    val pre = v.substringBefore('+').substringAfter('-', "")
+    val build = if (pre.isEmpty()) 99 else (pre.substringAfterLast('.').toIntOrNull() ?: 0).coerceIn(0, 98)
+    return (major * 1_000_000 + minor * 1_000 + patch) * 100 + build
 }
 
 // The release key (CI secrets, see .github/workflows/release.yml). Without it, release builds are

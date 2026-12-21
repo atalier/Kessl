@@ -20,6 +20,10 @@ if (-not $Version) {
         Select-Object -First 1).Matches[0].Groups[1].Value
 }
 if (-not $Out) { $Out = Join-Path $root "dist/kessl-$Version-windows-x64.msi" }
+# Windows Installer takes x.y.z only: a pre-release (0.3.0-canary.2) installs as its release's
+# version (kessl.wxs lets the same version replace it)
+$msiVersion = ($Version -split '[-+]')[0]
+if ($msiVersion -notmatch '^\d+\.\d+\.\d+$') { throw "not a version: $Version" }
 $wixVersion = ((wix --version) -split '\+')[0]
 foreach ($ext in 'WixToolset.UI.wixext', 'WixToolset.Firewall.wixext') {
     if (-not ((wix extension list -g) -match "^$ext $([regex]::Escape($wixVersion))")) {
@@ -36,7 +40,7 @@ if (-not $Notices) {
 }
 wix build (Join-Path $PSScriptRoot 'kessl.wxs') -arch x64 `
     -ext WixToolset.UI.wixext -ext WixToolset.Firewall.wixext `
-    -d "Version=$Version" -d "Bin=$(Resolve-Path (Join-Path $root $Bin))" -d "Assets=$(Join-Path $root 'assets')" `
+    -d "Version=$msiVersion" -d "Bin=$(Resolve-Path (Join-Path $root $Bin))" -d "Assets=$(Join-Path $root 'assets')" `
     -d "License=$(Join-Path $root 'LICENSE')" -d "Notices=$(Resolve-Path $Notices)" `
     -o $Out
 if ($LASTEXITCODE) { throw 'wix build failed' }

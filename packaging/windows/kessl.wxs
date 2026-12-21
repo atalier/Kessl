@@ -6,6 +6,10 @@
 
   - %ProgramFiles%\Kessl: kessl.exe, kessl-cli.exe (on the PATH)
   - Start menu shortcut; kessl:// links; a firewall rule, so sharing asks nothing
+  - Version: x.y.z only (Windows Installer has no pre-releases): build.ps1 gives a pre-release
+    such as 0.3.0-canary.2 the version 0.3.0, as its release has. Windows Installer compares
+    x.y.z only, so another build of the same x.y.z replaces this one too
+    (AllowSameVersionUpgrades): the next pre-release, then the release.
   - Updates: a newer MSI replaces this one (MajorUpgrade). The Kessl service, if the user
     installed it, is stopped while files change and started again after ("service start").
     Running launchers are closed and started again by the Restart Manager (they register
@@ -22,7 +26,7 @@
            Scope="perMachine"
            Compressed="yes">
     <SummaryInformation Description="Kessl, low-latency remote desktop" />
-    <MajorUpgrade DowngradeErrorMessage="A newer version of Kessl is already installed." />
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of Kessl is already installed." />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
 
     <Icon Id="kessl.ico" SourceFile="$(Assets)\kessl.ico" />

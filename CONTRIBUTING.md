@@ -161,6 +161,20 @@ GitHub release by [`.github/workflows/release.yml`](.github/workflows/release.ym
 - the server image `ghcr.io/atalier/kessl:<version>` and `:latest`, holding the app for its
   download page.
 
+**Pre-releases** come from tags on `develop`. Tag a commit of `develop` with the next release's
+version and a label, then push the tag:
+
+```
+git tag v0.3.0-canary.1 && git push origin v0.3.0-canary.1
+```
+
+The same workflow builds it and publishes a GitHub pre-release (the image as
+`:<version>` and `:canary`). Apps on the **Canary** update channel get it; **Stable** never
+does. Number the next ones `v0.3.0-canary.2` and so on. The workflow refuses a tag that is not on
+`develop`, has no label, or does not come after the latest release. Once `develop` is merged into
+`main`, GitVersion counts the tag and the release is `0.3.0`. Its installer replaces the
+pre-releases' installers, which carry the same Windows Installer version, 0.3.0.
+
 [GitVersion](https://gitversion.net) numbers releases from the tags and commit messages
 ([`GitVersion.yml`](GitVersion.yml)): each release is the previous one + 1 patch. In a commit
 message, `+semver: minor` (or `feature`) bumps the minor version, `+semver: major` (or

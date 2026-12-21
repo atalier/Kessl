@@ -1,4 +1,5 @@
-# Every push to main is built, tested and published as a GitHub release:
+# Every push to main is built, tested and published as a GitHub release, and every pre-release
+# tag on develop as a GitHub pre-release:
 #   kessl-<version>-windows-x64.msi           the installer (packaging/windows): what users get, and
 #                                               what the app's updates install
 #   kessl-<version>-windows-x64.zip           the app (kessl.exe; kessl-cli.exe, to run it
@@ -11,15 +12,24 @@
 #                                               with Kessl's LICENSE
 #   latest.json                               the update manifest: the version, and the installer's
 #                                               URL and SHA-256 (src/update.rs reads it from the latest
-#                                               release)
+#                                               release, and on the Canary channel from the newest
+#                                               pre-release too)
 #   SHA256SUMS.txt
-# and the server image ghcr.io/atalier/kessl:<version> and :latest, which also holds the app
-# (without its symbols) for its home page to offer.
+# and the server image ghcr.io/atalier/kessl:<version> and :latest (:canary for a pre-release),
+# which also holds the app (without its symbols) for its home page to offer.
 #
-# Version: GitVersion (GitVersion.yml), from the tags and commit messages: the last tag + 1
-# patch, or more with "+semver: minor" / "+semver: major" in a commit message. It is written
-# into Cargo.toml before building, so `kessl --version` matches. A push whose last commit
-# says [skip ci] runs nothing; its changes go out with the next release.
+# Version of a release: GitVersion (GitVersion.yml), from the tags and commit messages: the last
+# tag + 1 patch, or more with "+semver: minor" / "+semver: major" in a commit message. It is
+# written into Cargo.toml before building, so `kessl --version` matches. A push whose last
+# commit says [skip ci] runs nothing; its changes go out with the next release.
+#
+# Pre-releases: tag a commit of develop v<x.y.z>-<label>.<n>, x.y.z being the next release's
+# version, and push the tag:
+#   git tag v0.3.0-canary.1 && git push origin v0.3.0-canary.1
+# The tag is the version (the next one: v0.3.0-canary.2). The apps on the Canary update
+# channel get it; Stable never does. Once develop is merged into main, GitVersion counts the
+# tag, and the release is 0.3.0 (the release's MSI replaces the pre-releases': see kessl.wxs).
+# A tag that is not on develop, not a pre-release, or not after the latest release fails.
 #
 # Crash reports: the app sends them to the DSN in the repository variable KESSL_SENTRY_DSN
 # (Settings > Secrets and variables > Actions > Variables), built in. Without it, the app sends
@@ -45,6 +55,8 @@ name: Release
 on:
   push:
     branches: [main]
+    # pre-releases (paths-ignore does not apply to tags)
+    tags: ["v*-*"]
     # documentation alone does not change the binaries
     paths-ignore: ["**.md", "docs/**"]
   workflow_dispatch:
@@ -63,35 +75,74 @@ env:
 
 jobs:
   version:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     env:
       GITVERSION_TELEMETRY_OPTOUT: "1"
     outputs:
-      version: ${{ steps.gitversion.outputs.majorMinorPatch }}
-      new: ${{ steps.tag.outputs.new }}
+      version: ${{ steps.release.outputs.version || steps.prerelease.outputs.version }}
+      prerelease: ${{ steps.prerelease.outputs.version && 'true' || 'false' }}
+      new: ${{ steps.release.outputs.new || steps.prerelease.outputs.new }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0 # GitVersion reads the whole history and the tags
-      - uses: gittools/actions/gitversion/setup@v5.0.0
+      - if: github.ref == 'refs/heads/main'
+        uses: gittools/actions/gitversion/setup@v5.0.0
         with:
           versionSpec: "7.0.x"
-      - id: gitversion
+      - if: github.ref == 'refs/heads/main'
+        id: gitversion
         uses: gittools/actions/gitversion/execute@v5.0.0
       # Same version as an existing tag: a re-run of a released commit, or a "=semver: none"
       # commit since that tag (it stops bumps until a "+semver: patch" commit).
-      - id: tag
+      - if: github.ref == 'refs/heads/main'
+        id: release
         name: Check the version is new
         env:
           VERSION: ${{ steps.gitversion.outputs.majorMinorPatch }}
         run: |
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           if git rev-parse -q --verify "refs/tags/v$VERSION" >/dev/null; then
             echo "new=false" >> "$GITHUB_OUTPUT"
             echo "### v$VERSION already exists: nothing new to release" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "new=true" >> "$GITHUB_OUTPUT"
             echo "### Releasing v$VERSION" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - if: startsWith(github.ref, 'refs/tags/')
+        id: prerelease
+        name: Check the pre-release tag
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          core="${version%%-*}"
+          # x.y.z-label or x.y.z-label.n (semantic versioning, without build metadata)
+          if ! [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*$ ]]; then
+            echo "::error::$TAG is not a pre-release tag: tag develop v<x.y.z>-<label>.<n>, such as v0.3.0-canary.1"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/develop; then
+            echo "::error::$TAG is not on develop: pre-releases are tagged on develop"
+            exit 1
+          fi
+          # after the latest release: x.y.z-label comes before x.y.z
+          latest=$(git tag --list 'v[0-9]*' | grep -v -- - | sed 's/^v//' | sort -V | tail -n 1 || true)
+          newest=$(printf '%s\n%s\n' "$core" "$latest" | sort -V | tail -n 1)
+          if [ -n "$latest" ] && { [ "$newest" != "$core" ] || [ "$core" = "$latest" ]; }; then
+            echo "::error::$TAG comes before the latest release, v$latest: tag the next version, such as v${latest%.*}.$(( ${latest##*.} + 1 ))-canary.1"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "new=false" >> "$GITHUB_OUTPUT"
+            echo "### $TAG is published already: nothing new to release" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+            echo "### Pre-releasing $TAG" >> "$GITHUB_STEP_SUMMARY"
           fi
 
   # The licenses of the third-party crates compiled into the programs (about.toml, about.hbs):
@@ -386,9 +437,10 @@ jobs:
           build-contexts: build=prebuilt
           platforms: linux/amd64
           push: true
+          # :latest is the latest release's, :canary the latest pre-release's
           tags: |
             ${{ env.IMAGE }}:${{ env.VERSION }}
-            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:${{ needs.version.outputs.prerelease == 'true' && 'canary' || 'latest' }}
           # the source label links the package to this repository (and its access rights)
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
@@ -402,6 +454,7 @@ jobs:
       contents: write
     env:
       VERSION: ${{ needs.version.outputs.version }}
+      PRERELEASE: ${{ needs.version.outputs.prerelease }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v7
@@ -422,8 +475,18 @@ jobs:
             --arg sha "$(sha256sum "dist/$msi" | cut -d' ' -f1)" \
             '{version: $version, windows: {url: $url, sha256: $sha}}' > dist/latest.json
           (cd dist && sha256sum -- * > SHA256SUMS.txt)
-          prev=$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD 2>/dev/null || true)
+          # the notes: the changes since the previous release, or for a pre-release since the
+          # previous tag (pre-release or release)
+          if [ "$PRERELEASE" = true ]; then
+            prev=$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude "$tag" HEAD 2>/dev/null || true)
+          else
+            prev=$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude 'v*-*' HEAD 2>/dev/null || true)
+          fi
           {
+            if [ "$PRERELEASE" = true ]; then
+              echo "Pre-release, from develop: Kessl's **Canary** update channel installs it (Settings, then Updates)."
+              echo
+            fi
             if [ -n "$prev" ]; then
               echo "## Changes since $prev"
               echo
@@ -438,8 +501,18 @@ jobs:
             echo
             echo "**Server image**: \`$IMAGE:$VERSION\`"
           } > notes.md
-          gh release create "$tag" dist/* \
-            --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" \
-            --title "Kessl $VERSION" \
-            --notes-file notes.md
+          if [ "$PRERELEASE" = true ]; then
+            # the pushed tag: never "Latest", which stays the latest release
+            gh release create "$tag" dist/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --verify-tag \
+              --prerelease \
+              --title "Kessl $VERSION" \
+              --notes-file notes.md
+          else
+            gh release create "$tag" dist/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "Kessl $VERSION" \
+              --notes-file notes.md
+          fi
