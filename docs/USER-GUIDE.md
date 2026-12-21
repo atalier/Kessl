@@ -77,6 +77,22 @@ computers never get the question.
 - Hosts must run this version of Kessl or a later one. Older versions cannot ask, so the server
   sends them only their own account's computers. Linux hosts cannot ask yet either.
 
+### Organisations
+
+To share computers with a team, create an organisation under **Organisations** on the server's
+web page: you become its owner. Add people by the email of their account, as an **Owner** or a
+**Member**. Then open each computer to share and pick the organisation under **Shared with**.
+Every member shares their own computers this way: nobody else can share yours.
+
+- **Owners** connect to the organisation's computers without the question, as if they were
+  their own. They also add and remove members, change roles, rename and delete the
+  organisation. Share a computer only with an organisation whose owners you trust.
+- **Members** connect after someone at the screen accepts, as above.
+- Leaving an organisation, or being removed from it, unshares your computers from it.
+- An organisation keeps at least one owner: make someone else owner before you leave, or
+  delete it.
+- Server administrators can manage every organisation.
+
 ### Share link
 
 Off by default. In the **Local network** tab, click **Enable local hosting** and confirm (or run

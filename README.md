@@ -16,8 +16,9 @@ you can also self-host.
   directly (NAT hole punching) and relays the session when no direct path exists.
 - **End-to-end encrypted.** Even when relayed, the server only sees encrypted packets.
 - **Safe by default.** Through a server, your own computers connect, and other accounts only
-  if you list them and someone at the screen accepts. Nothing a stranger could copy, such as a
-  link, opens yours. A share link on your own network is an explicit choice.
+  if you share with them and someone at the screen accepts (an organisation's owners excepted).
+  Nothing a stranger could copy, such as a link, opens yours. A share link on your own network is
+  an explicit choice.
 - **Unattended access.** Reach your own computers at any time, sign-in screen and UAC prompts
   included.
 - **Everything you expect:** sound, clipboard, file transfer, several monitors, gamepads (Xbox
@@ -62,7 +63,8 @@ reach a computer even when nobody is signed in to it, see **Startup** under **Se
 
 To let someone else in, add their account to the computer on the server's web page: they see
 it under **Shared with you**, and each time they connect, the person at the computer's screen
-accepts or refuses.
+accepts or refuses. To share with a team, create an organisation on the web page and share the
+computer with it: its owners connect without the question, its members like anyone else.
 
 ### A share link, on your own network
 

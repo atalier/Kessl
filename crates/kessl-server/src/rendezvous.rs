@@ -406,8 +406,8 @@ async fn handle_msg(
             let ask = access == db::Access::Allowed;
             if ask && !host.confirm {
                 let message = format!(
-                    "{} runs an older Kessl that cannot ask the person at its screen: only its owner can connect \
-                     until it is updated.",
+                    "{} runs an older Kessl that cannot ask the person at its screen: it lets you connect once \
+                     it is updated.",
                     host.name
                 );
                 hub.journal.refused(app.user.id, guest, &message);

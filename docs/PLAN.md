@@ -56,9 +56,9 @@ GUEST   kyproto video endpoint ◄───────────────�
   keyframe, rather than letting latency build up.
 - **Security**: the host has a self-signed certificate, which guests pin by its SHA-256
   fingerprint, and checks a token from each guest: a one-time token from the server (for a
-  computer of the account, or an account on the host's allow list once the person at the
-  screen accepted), or the share link's access token when the host's user accepts links (off by
-  default).
+  computer of the account or of an organisation it owns, or an account the computer is shared
+  with once the person at the screen accepted), or the share link's access token when the
+  host's user accepts links (off by default).
 
 ## Connecting across the internet
 
@@ -80,7 +80,7 @@ Kyber assumes a reachable address, so Kessl adds its own rendezvous and relay:
 
 Accounts sign in through the browser (a device code, so single sign-on works too). Only
 signed-in apps use the rendezvous and the relay. A user reaches their own computers, and the
-computers whose owners put them on their allow list.
+computers whose owners shared them with it, directly or through an organisation.
 
 **Other accounts.** Each computer has an allow list on the server (`computer_access`, edited on
 its web page by its owner). The server routes a guest only to its own computers, or to a
@@ -89,7 +89,17 @@ computer that lists it. For a listed account it first sends the host the guest's
 in a process of its own (`kessl ask`: as the signed-in user under the service, so nobody signed
 in means refused), and answers (`Answer`). The guest gets its route only on a yes; a no, no
 answer within 30 s, or no answer from the host at all within 45 s refuses it. Hosts say whether
-they can ask (`Host { confirm }`): older ones cannot, and are sent only their owner's guests.
+they can ask (`Host { confirm }`): older ones cannot, and are sent only guests that need no
+question.
+
+**Organisations.** Any account can create one (`organisations`, `organisation_members` with the
+role `owner` or `member`) and becomes its owner; owners and administrators manage it, and it
+keeps at least one owner (membership changes lock the organisation's row). A member shares
+their own computers with it (`computer_organisations`); leaving unshares them. For the server,
+an owner of an organisation a computer is shared with is a co-owner: routed without a question,
+like the computer's owner (`Incoming` without an `account`, so older hosts are fine). A member is
+asked like an account on the allow list. `/api/v1/computers` marks the co-owner's shared
+computers (`co_owner`), so the apps do not announce a question.
 
 **No guests without an account.** Earlier versions routed guests holding a share link or a
 one-time code through the server. Anyone holding a copied link could then control the
@@ -115,6 +125,7 @@ only when the host's user turns them on.
 - Accounts with single sign-on, rendezvous, hole punching and relay; share links on the local
   network (off by default).
 - Other accounts of the same server, per computer, with a question to the person at the screen.
+- Organisations: their owners connect to the computers shared with them without the question.
 - Adaptive bitrate and frame skipping.
 - File transfer both ways, session recording (MP4, no re-encoding), several guests with shared
   control.
@@ -131,7 +142,7 @@ Not in a fixed order; contributions are welcome on any of these.
 - Android phone and tablet app (touch input).
 
 **Access control**
-- Organisations: members with the right role share some computers as owners.
+- Organisation roles from single sign-on groups.
 - Local network discovery, with one-time codes, for guests without an account (the Android TV
   app included).
 

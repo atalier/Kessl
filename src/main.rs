@@ -465,6 +465,7 @@ fn main() -> Result<()> {
                 let this = if c.id == acc.computer_id { " (this computer)" } else { "" };
                 let state = if c.online { "shared" } else { "offline" };
                 let owner = match &c.owner {
+                    Some(o) if c.co_owner => format!(" (shared by {} <{}>)", o.name, o.email),
                     Some(o) => format!(" (shared by {} <{}>: they accept each session)", o.name, o.email),
                     None => String::new(),
                 };
@@ -583,7 +584,7 @@ fn computer_target(name: &str) -> Result<kessl_client::Target> {
     if !found.online {
         anyhow::bail!("{} is not shared right now", found.name);
     }
-    if let Some(owner) = &found.owner {
+    if let Some(owner) = found.owner.as_ref().filter(|_| !found.co_owner) {
         println!("Waiting for the person at {} ({}'s computer) to accept…", found.name, owner.name);
     }
     let (server, token) = account::server_account(&acc)?;

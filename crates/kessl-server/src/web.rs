@@ -54,7 +54,16 @@ pub fn router(state: AppState) -> Router {
         .route("/computers/{id}", get(computer_page))
         .route("/computers/{id}/people", post(computer_allow))
         .route("/computers/{id}/people/{user_id}/remove", post(computer_disallow))
+        .route("/computers/{id}/organisations", post(computer_share))
+        .route("/computers/{id}/organisations/{organisation}/remove", post(computer_unshare))
         .route("/computers/{id}/signout", post(computer_signout))
+        .route("/organisations", get(organisations).post(create_organisation))
+        .route("/organisations/{id}", get(organisation_page))
+        .route("/organisations/{id}/members", post(add_member))
+        .route("/organisations/{id}/members/{user_id}/role", post(set_role))
+        .route("/organisations/{id}/members/{user_id}/remove", post(remove_member))
+        .route("/organisations/{id}/rename", post(rename_organisation))
+        .route("/organisations/{id}/delete", post(delete_organisation))
         .route("/account", get(account))
         .route("/account/password", post(change_password))
         .route("/account/signout-others", post(signout_others))
@@ -134,6 +143,15 @@ impl Done {
             "computer" => "The computer is signed out.",
             "allowed" => "They can connect now (the person at the computer's screen accepts each session).",
             "removed" => "Removed: they can no longer connect.",
+            "shared" => "Shared: its members can connect.",
+            "unshared" => "No longer shared with the organisation.",
+            "org-created" => "Organisation created: add its members below.",
+            "member-added" => "Added.",
+            "role" => "Role changed.",
+            "member-removed" => "Removed from the organisation: their computers are no longer shared with it.",
+            "renamed" => "Renamed.",
+            "left" => "You left the organisation.",
+            "org-deleted" => "Organisation deleted.",
             _ => return None,
         })
     }
@@ -159,10 +177,32 @@ async fn own_host(st: &AppState, session: &Session, id: i64) -> Result<db::Compu
         .ok_or(WebError::Denied(StatusCode::NOT_FOUND, "You have no such computer."))
 }
 
+/// The page of one of the session user's computers.
+async fn render_computer(
+    st: &AppState,
+    session: &Session,
+    computer: &db::Computer,
+    ok: Option<&str>,
+    error: Option<&str>,
+    email: &str,
+) -> Result<maud::Markup, WebError> {
+    let people = db::allowed_users(&st.db, computer.id).await?;
+    let organisations = db::computer_organisations(&st.db, computer.id).await?;
+    let mut choices = db::organisations(&st.db, session.user.id, false).await?;
+    choices.retain(|c| !organisations.iter().any(|o| o.id == c.id));
+    let view = pages::ComputerPage {
+        computer,
+        online: st.is_online(computer.id),
+        people: &people,
+        organisations: &organisations,
+        choices: &choices,
+    };
+    Ok(pages::computer(session, &view, ok, error, email))
+}
+
 async fn computer_page(State(st): State<AppState>, session: Session, Path(id): Path<i64>, Query(done): Query<Done>) -> WebResult {
     let computer = own_host(&st, &session, id).await?;
-    let people = db::allowed_users(&st.db, id).await?;
-    Ok(pages::computer(&session, &computer, st.is_online(id), &people, done.message(), None, "").into_response())
+    Ok(render_computer(&st, &session, &computer, done.message(), None, "").await?.into_response())
 }
 
 #[derive(Deserialize)]
@@ -183,8 +223,7 @@ async fn computer_allow(State(st): State<AppState>, session: Session, Path(id): 
         Err(db::AllowError::Owner) => "That is your own account: your computers connect without asking.",
         Err(db::AllowError::NotHost) => "This computer cannot be connected to.",
     };
-    let people = db::allowed_users(&st.db, id).await?;
-    let page = pages::computer(&session, &computer, st.is_online(id), &people, None, Some(problem), &f.email);
+    let page = render_computer(&st, &session, &computer, None, Some(problem), &f.email).await?;
     Ok((StatusCode::BAD_REQUEST, page).into_response())
 }
 
@@ -200,6 +239,222 @@ async fn computer_disallow(
         tracing::info!("{} no longer lets user {user_id} connect to computer {id}", session.user.email);
     }
     Ok(Redirect::to(&format!("/computers/{id}?done=removed")).into_response())
+}
+
+#[derive(Deserialize)]
+struct ShareForm {
+    csrf: String,
+    organisation: i64,
+}
+
+async fn computer_share(State(st): State<AppState>, session: Session, Path(id): Path<i64>, Form(f): Form<ShareForm>) -> WebResult {
+    session.check_csrf(&f.csrf)?;
+    let computer = own_host(&st, &session, id).await?;
+    if !db::share_with_organisation(&st.db, &computer, f.organisation).await? {
+        let page = render_computer(&st, &session, &computer, None, Some("You are not in that organisation."), "").await?;
+        return Ok((StatusCode::BAD_REQUEST, page).into_response());
+    }
+    tracing::info!("{} shares computer {id} with organisation {}", session.user.email, f.organisation);
+    Ok(Redirect::to(&format!("/computers/{id}?done=shared")).into_response())
+}
+
+async fn computer_unshare(
+    State(st): State<AppState>,
+    session: Session,
+    Path((id, organisation)): Path<(i64, i64)>,
+    Form(f): Form<CsrfForm>,
+) -> WebResult {
+    session.check_csrf(&f.csrf)?;
+    own_host(&st, &session, id).await?;
+    if db::unshare_organisation(&st.db, id, organisation).await? {
+        tracing::info!("{} no longer shares computer {id} with organisation {organisation}", session.user.email);
+    }
+    Ok(Redirect::to(&format!("/computers/{id}?done=unshared")).into_response())
+}
+
+// --- organisations ---
+
+/// Organisation `id` as the session user sees it: members, and administrators.
+struct OrganisationView {
+    organisation: db::Organisation,
+    role: Option<db::Role>,
+    manage: bool,
+}
+
+async fn organisation_view(st: &AppState, session: &Session, id: i64) -> Result<OrganisationView, WebError> {
+    let not_found = WebError::Denied(StatusCode::NOT_FOUND, "There is no such organisation.");
+    let organisation = db::organisation(&st.db, id).await?.ok_or(not_found)?;
+    let role = db::role(&st.db, id, session.user.id).await?;
+    if role.is_none() && !session.user.is_admin {
+        return Err(WebError::Denied(StatusCode::NOT_FOUND, "There is no such organisation."));
+    }
+    let manage = role == Some(db::Role::Owner) || session.user.is_admin;
+    Ok(OrganisationView { organisation, role, manage })
+}
+
+/// Organisation `id`, which the session user manages (an owner, or an administrator).
+async fn managed_organisation(st: &AppState, session: &Session, id: i64) -> Result<OrganisationView, WebError> {
+    let view = organisation_view(st, session, id).await?;
+    if !view.manage {
+        return Err(WebError::Denied(StatusCode::FORBIDDEN, "Only the organisation's owners can do this."));
+    }
+    Ok(view)
+}
+
+async fn render_organisation(
+    st: &AppState,
+    session: &Session,
+    view: &OrganisationView,
+    ok: Option<&str>,
+    error: Option<&str>,
+    email: &str,
+) -> Result<maud::Markup, WebError> {
+    let id = view.organisation.id;
+    let members = db::members(&st.db, id).await?;
+    let computers = db::organisation_computers(&st.db, id).await?;
+    let page = pages::OrganisationPage {
+        organisation: &view.organisation,
+        role: view.role,
+        manage: view.manage,
+        members: &members,
+        computers: &computers,
+    };
+    Ok(pages::organisation(session, &page, |c| st.is_online(c), ok, error, email))
+}
+
+/// A name of 1 to 100 characters, trimmed.
+fn organisation_name(name: &str) -> Option<&str> {
+    let name = name.trim();
+    (!name.is_empty() && name.chars().count() <= 100).then_some(name)
+}
+
+const BAD_NAME: &str = "The name must have 1 to 100 characters.";
+
+async fn organisations(State(st): State<AppState>, session: Session, Query(done): Query<Done>) -> WebResult {
+    let list = db::organisations(&st.db, session.user.id, session.user.is_admin).await?;
+    Ok(pages::organisations(&session, &list, done.message(), None, "").into_response())
+}
+
+#[derive(Deserialize)]
+struct NameForm {
+    csrf: String,
+    name: String,
+}
+
+async fn create_organisation(State(st): State<AppState>, session: Session, Form(f): Form<NameForm>) -> WebResult {
+    session.check_csrf(&f.csrf)?;
+    let Some(name) = organisation_name(&f.name) else {
+        let list = db::organisations(&st.db, session.user.id, session.user.is_admin).await?;
+        let page = pages::organisations(&session, &list, None, Some(BAD_NAME), &f.name);
+        return Ok((StatusCode::BAD_REQUEST, page).into_response());
+    };
+    let id = db::create_organisation(&st.db, name, session.user.id).await?;
+    tracing::info!("{} created organisation {id} ({name})", session.user.email);
+    Ok(Redirect::to(&format!("/organisations/{id}?done=org-created")).into_response())
+}
+
+async fn organisation_page(State(st): State<AppState>, session: Session, Path(id): Path<i64>, Query(done): Query<Done>) -> WebResult {
+    let view = organisation_view(&st, &session, id).await?;
+    Ok(render_organisation(&st, &session, &view, done.message(), None, "").await?.into_response())
+}
+
+fn member_problem(e: db::MemberError) -> &'static str {
+    match e {
+        db::MemberError::NoSuchUser => "There is no account with this email on this server: they sign in here first.",
+        db::MemberError::AlreadyMember => "They are a member already: change their role in the list.",
+        db::MemberError::NotMember => "They are not a member.",
+        db::MemberError::LastOwner => "The organisation needs another owner first (or delete it).",
+    }
+}
+
+#[derive(Deserialize)]
+struct MemberForm {
+    csrf: String,
+    email: String,
+    role: String,
+}
+
+async fn add_member(State(st): State<AppState>, session: Session, Path(id): Path<i64>, Form(f): Form<MemberForm>) -> WebResult {
+    session.check_csrf(&f.csrf)?;
+    let view = managed_organisation(&st, &session, id).await?;
+    let role = db::Role::parse(&f.role).ok_or(WebError::Denied(StatusCode::BAD_REQUEST, "There is no such role."))?;
+    match db::add_member(&st.db, id, &f.email, role).await? {
+        Ok(user) => {
+            tracing::info!("{} added {} to organisation {id} as {}", session.user.email, user.email, role.as_str());
+            Ok(Redirect::to(&format!("/organisations/{id}?done=member-added")).into_response())
+        }
+        Err(e) => {
+            let page = render_organisation(&st, &session, &view, None, Some(member_problem(e)), &f.email).await?;
+            Ok((StatusCode::BAD_REQUEST, page).into_response())
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct RoleForm {
+    csrf: String,
+    role: String,
+}
+
+async fn set_role(
+    State(st): State<AppState>,
+    session: Session,
+    Path((id, user_id)): Path<(i64, i64)>,
+    Form(f): Form<RoleForm>,
+) -> WebResult {
+    session.check_csrf(&f.csrf)?;
+    let view = managed_organisation(&st, &session, id).await?;
+    let role = db::Role::parse(&f.role).ok_or(WebError::Denied(StatusCode::BAD_REQUEST, "There is no such role."))?;
+    if let Err(e) = db::set_role(&st.db, id, user_id, role).await? {
+        let page = render_organisation(&st, &session, &view, None, Some(member_problem(e)), "").await?;
+        return Ok((StatusCode::BAD_REQUEST, page).into_response());
+    }
+    tracing::info!("{} made user {user_id} {} of organisation {id}", session.user.email, role.as_str());
+    Ok(Redirect::to(&format!("/organisations/{id}?done=role")).into_response())
+}
+
+/// Removes a member (owners, administrators), or leaves (any member, for themselves).
+async fn remove_member(
+    State(st): State<AppState>,
+    session: Session,
+    Path((id, user_id)): Path<(i64, i64)>,
+    Form(f): Form<CsrfForm>,
+) -> WebResult {
+    session.check_csrf(&f.csrf)?;
+    let leaving = user_id == session.user.id;
+    let view = if leaving { organisation_view(&st, &session, id).await? } else { managed_organisation(&st, &session, id).await? };
+    if let Err(e) = db::remove_member(&st.db, id, user_id).await? {
+        let page = render_organisation(&st, &session, &view, None, Some(member_problem(e)), "").await?;
+        return Ok((StatusCode::BAD_REQUEST, page).into_response());
+    }
+    if leaving {
+        tracing::info!("{} left organisation {id}", session.user.email);
+        let to = if session.user.is_admin { format!("/organisations/{id}?done=left") } else { "/organisations?done=left".into() };
+        return Ok(Redirect::to(&to).into_response());
+    }
+    tracing::info!("{} removed user {user_id} from organisation {id}", session.user.email);
+    Ok(Redirect::to(&format!("/organisations/{id}?done=member-removed")).into_response())
+}
+
+async fn rename_organisation(State(st): State<AppState>, session: Session, Path(id): Path<i64>, Form(f): Form<NameForm>) -> WebResult {
+    session.check_csrf(&f.csrf)?;
+    let view = managed_organisation(&st, &session, id).await?;
+    let Some(name) = organisation_name(&f.name) else {
+        let page = render_organisation(&st, &session, &view, None, Some(BAD_NAME), "").await?;
+        return Ok((StatusCode::BAD_REQUEST, page).into_response());
+    };
+    db::rename_organisation(&st.db, id, name).await?;
+    tracing::info!("{} renamed organisation {id} to {name}", session.user.email);
+    Ok(Redirect::to(&format!("/organisations/{id}?done=renamed")).into_response())
+}
+
+async fn delete_organisation(State(st): State<AppState>, session: Session, Path(id): Path<i64>, Form(f): Form<CsrfForm>) -> WebResult {
+    session.check_csrf(&f.csrf)?;
+    let view = managed_organisation(&st, &session, id).await?;
+    if db::delete_organisation(&st.db, id).await? {
+        tracing::info!("{} deleted organisation {id} ({})", session.user.email, view.organisation.name);
+    }
+    Ok(Redirect::to("/organisations?done=org-deleted").into_response())
 }
 
 /// A file of the home page. No sign-in: whoever has the link gets it (see `downloads`).

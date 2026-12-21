@@ -26,10 +26,17 @@ data class Account(
         JSONObject().put("server", JSONObject(info)).put("token", token).put("computer", computerId).toString()
 }
 
-/** A computer of the account, as the server lists it. */
-/** A computer to connect to. [owner]: the name of its account when it is not this one's (shared
- * with it: the person at that computer accepts each session). */
-data class RemoteComputer(val id: Long, val name: String, val online: Boolean, val lastSeen: Long?, val owner: String? = null)
+/** A computer to connect to, as the server lists it. [owner]: the name of its account when it is
+ * not this one's (shared with it: the person at that computer accepts each session, unless
+ * [coOwner]: this account owns an organisation it is shared with). */
+data class RemoteComputer(
+    val id: Long,
+    val name: String,
+    val online: Boolean,
+    val lastSeen: Long?,
+    val owner: String? = null,
+    val coOwner: Boolean = false,
+)
 
 /** A sign-in waiting for approval in a browser. */
 data class LoginPending(
@@ -180,6 +187,7 @@ object ServerApi {
                 online = c.getBoolean("online"),
                 lastSeen = if (c.isNull("last_seen")) null else c.getLong("last_seen"),
                 owner = c.optJSONObject("owner")?.optString("name")?.takeIf { it.isNotEmpty() },
+                coOwner = c.optBoolean("co_owner", false),
             )
         }
         val order = compareBy<RemoteComputer>({ !it.online }, { it.name.lowercase() })

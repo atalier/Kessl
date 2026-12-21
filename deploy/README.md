@@ -37,6 +37,9 @@ sign in as the first administrator:
   for each (a lost laptop, say). Below, the app to download (see [The app](#the-app)).
 - **Users** (administrators): add users, give or take administrator rights, disable an
   account (signs it out at once, its apps too), set a password, delete.
+- **Organisations** (everyone): create one, add its members as owners or members; each member
+  shares their own computers with it from the computer's page. Administrators see and manage
+  every organisation.
 - **Account** (everyone): change your password, sign out other browsers.
 - **Connections** (administrators): how apps connected over the last 1 to 90 days (direct
   over the internet or the local network, relayed, failed, refused) with the times they

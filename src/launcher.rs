@@ -441,10 +441,10 @@ impl Launcher {
         let Some(acc) = self.store.account.clone() else { return };
         let id = computer.id;
         self.pending = None;
-        // another account's computer: the person there accepts first
+        // another account's computer: the person there accepts first (unless a co-owner)
         let label = match &computer.owner {
-            Some(_) => format!("{}: waiting for the person there to accept", computer.name),
-            None => computer.name.clone(),
+            Some(_) if !computer.co_owner => format!("{}: waiting for the person there to accept", computer.name),
+            _ => computer.name.clone(),
         };
         self.start_session(ctx, label, move || {
             let (server, token) = account::server_account(&acc)?;
@@ -1110,7 +1110,11 @@ impl Launcher {
                             let state = match (this, c.online) {
                                 _ if c.owner.is_some() => {
                                     let owner = c.owner.as_ref().map_or("", |o| o.name.as_str());
-                                    if c.online { format!("{owner} · online · they accept each session") } else { format!("{owner} · offline") }
+                                    match (c.online, c.co_owner) {
+                                        (true, false) => format!("{owner} · online · they accept each session"),
+                                        (true, true) => format!("{owner} · online"),
+                                        (false, _) => format!("{owner} · offline"),
+                                    }
                                 }
                                 (true, true) => "This computer · online".to_string(),
                                 (true, false) => "This computer".to_string(),

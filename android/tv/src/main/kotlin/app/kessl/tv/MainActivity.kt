@@ -268,7 +268,7 @@ private fun HomeScreen(
                                 Text(
                                     when {
                                         !c.online -> "Not shared right now"
-                                        c.owner != null -> "Shared: they accept each session"
+                                        c.owner != null && !c.coOwner -> "Shared: they accept each session"
                                         else -> "Shared: ready"
                                     },
                                     style = MaterialTheme.typography.bodySmall,

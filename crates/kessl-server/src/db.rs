@@ -271,15 +271,20 @@ pub async fn own_computer(pool: &PgPool, id: i64, user_id: i64) -> Result<Option
 pub enum Access {
     /// Its own: connects without asking.
     Owner,
-    /// On its allow list: the person at the computer's screen accepts each session.
+    /// An owner of an organisation the computer is shared with: connects without asking too.
+    CoOwner,
+    /// On its allow list, or a member of an organisation it is shared with: the person at the
+    /// computer's screen accepts each session.
     Allowed,
 }
 
 /// Whether `user_id` may connect to computer `computer_id`, and how. None: not at all (or no
 /// such computer, or its owner is disabled).
 pub async fn access(pool: &PgPool, computer_id: i64, user_id: i64) -> Result<Option<Access>> {
-    let row: Option<(bool, bool)> = sqlx::query_as(
-        "SELECT c.user_id = $2, EXISTS (SELECT 1 FROM computer_access a WHERE a.computer_id = c.id AND a.user_id = $2) \
+    let row: Option<(bool, bool, Option<bool>)> = sqlx::query_as(
+        "SELECT c.user_id = $2, EXISTS (SELECT 1 FROM computer_access a WHERE a.computer_id = c.id AND a.user_id = $2), \
+         (SELECT bool_or(m.role = 'owner') FROM computer_organisations co JOIN organisation_members m \
+          ON m.organisation_id = co.organisation_id AND m.user_id = $2 WHERE co.computer_id = c.id) \
          FROM computers c JOIN users o ON o.id = c.user_id WHERE c.id = $1 AND NOT o.disabled",
     )
     .bind(computer_id)
@@ -287,8 +292,9 @@ pub async fn access(pool: &PgPool, computer_id: i64, user_id: i64) -> Result<Opt
     .fetch_optional(pool)
     .await?;
     Ok(match row {
-        Some((true, _)) => Some(Access::Owner),
-        Some((false, true)) => Some(Access::Allowed),
+        Some((true, _, _)) => Some(Access::Owner),
+        Some((_, _, Some(true))) => Some(Access::CoOwner),
+        Some((_, true, _) | (_, _, Some(false))) => Some(Access::Allowed),
         _ => None,
     })
 }
@@ -357,18 +363,309 @@ pub struct SharedComputer {
     pub computer: Computer,
     pub owner_email: String,
     pub owner_name: String,
+    /// Connects without asking (see [`Access::CoOwner`]).
+    pub co_owner: bool,
 }
 
-/// The computers other (enabled) accounts let `user_id` connect to.
+/// The computers other (enabled) accounts let `user_id` connect to: through their allow list or
+/// an organisation.
 pub async fn shared_with(pool: &PgPool, user_id: i64) -> Result<Vec<SharedComputer>> {
     Ok(sqlx::query_as(
-        "SELECT c.id, c.user_id, c.name, c.created_at, c.last_seen_at, c.can_host, o.email AS owner_email, o.name AS owner_name \
-         FROM computer_access a JOIN computers c ON c.id = a.computer_id JOIN users o ON o.id = c.user_id \
-         WHERE a.user_id = $1 AND c.user_id <> $1 AND c.can_host AND NOT o.disabled ORDER BY lower(o.name), lower(c.name), c.id",
+        "SELECT c.id, c.user_id, c.name, c.created_at, c.last_seen_at, c.can_host, o.email AS owner_email, \
+         o.name AS owner_name, bool_or(s.co_owner) AS co_owner \
+         FROM (SELECT computer_id, false AS co_owner FROM computer_access WHERE user_id = $1 \
+               UNION ALL \
+               SELECT co.computer_id, m.role = 'owner' FROM computer_organisations co \
+               JOIN organisation_members m ON m.organisation_id = co.organisation_id WHERE m.user_id = $1) s \
+         JOIN computers c ON c.id = s.computer_id JOIN users o ON o.id = c.user_id \
+         WHERE c.user_id <> $1 AND c.can_host AND NOT o.disabled \
+         GROUP BY c.id, o.id ORDER BY lower(o.name), lower(c.name), c.id",
     )
     .bind(user_id)
     .fetch_all(pool)
     .await?)
+}
+
+// --- organisations ---
+
+/// A member's role in an organisation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// Manages the organisation; connects to its computers without asking.
+    Owner,
+    /// Connects to its computers once the person at the screen accepts.
+    Member,
+}
+
+impl Role {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Member => "member",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "owner" => Some(Self::Owner),
+            "member" => Some(Self::Member),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct Organisation {
+    pub id: i64,
+    pub name: String,
+}
+
+/// An organisation in a list, with the user's role (None: an administrator's view of one they
+/// are not in).
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct OrganisationSummary {
+    pub id: i64,
+    pub name: String,
+    role: Option<String>,
+    pub members: i64,
+    pub computers: i64,
+}
+
+impl OrganisationSummary {
+    pub fn role(&self) -> Option<Role> {
+        self.role.as_deref().and_then(Role::parse)
+    }
+}
+
+/// The organisations of `user_id`; with `all`, every organisation (administrators).
+pub async fn organisations(pool: &PgPool, user_id: i64, all: bool) -> Result<Vec<OrganisationSummary>> {
+    Ok(sqlx::query_as(
+        "SELECT g.id, g.name, me.role, \
+         (SELECT count(*) FROM organisation_members m WHERE m.organisation_id = g.id) AS members, \
+         (SELECT count(*) FROM computer_organisations co WHERE co.organisation_id = g.id) AS computers \
+         FROM organisations g LEFT JOIN organisation_members me ON me.organisation_id = g.id AND me.user_id = $1 \
+         WHERE $2 OR me.user_id IS NOT NULL ORDER BY lower(g.name), g.id",
+    )
+    .bind(user_id)
+    .bind(all)
+    .fetch_all(pool)
+    .await?)
+}
+
+pub async fn organisation(pool: &PgPool, id: i64) -> Result<Option<Organisation>> {
+    Ok(sqlx::query_as("SELECT id, name FROM organisations WHERE id = $1").bind(id).fetch_optional(pool).await?)
+}
+
+/// The role of `user_id` in organisation `id`, if a member.
+pub async fn role(pool: &PgPool, id: i64, user_id: i64) -> Result<Option<Role>> {
+    let role: Option<String> =
+        sqlx::query_scalar("SELECT role FROM organisation_members WHERE organisation_id = $1 AND user_id = $2")
+            .bind(id)
+            .bind(user_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(role.as_deref().and_then(Role::parse))
+}
+
+/// Creates an organisation with `user_id` as its owner.
+pub async fn create_organisation(pool: &PgPool, name: &str, user_id: i64) -> Result<i64> {
+    let mut tx = pool.begin().await?;
+    let id: i64 = sqlx::query_scalar("INSERT INTO organisations (name) VALUES ($1) RETURNING id")
+        .bind(name)
+        .fetch_one(&mut *tx)
+        .await?;
+    sqlx::query("INSERT INTO organisation_members (organisation_id, user_id, role) VALUES ($1, $2, 'owner')")
+        .bind(id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+pub async fn rename_organisation(pool: &PgPool, id: i64, name: &str) -> Result<()> {
+    sqlx::query("UPDATE organisations SET name = $2 WHERE id = $1").bind(id).bind(name).execute(pool).await?;
+    Ok(())
+}
+
+/// Deletes an organisation: its members and computers are no longer shared through it.
+pub async fn delete_organisation(pool: &PgPool, id: i64) -> Result<bool> {
+    Ok(sqlx::query("DELETE FROM organisations WHERE id = $1").bind(id).execute(pool).await?.rows_affected() == 1)
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct Member {
+    pub user_id: i64,
+    pub email: String,
+    pub name: String,
+    role: String,
+    pub added_at: DateTime<Utc>,
+}
+
+impl Member {
+    pub fn role(&self) -> Role {
+        Role::parse(&self.role).unwrap_or(Role::Member)
+    }
+}
+
+/// The members of an organisation, owners first.
+pub async fn members(pool: &PgPool, id: i64) -> Result<Vec<Member>> {
+    Ok(sqlx::query_as(
+        "SELECT u.id AS user_id, u.email, u.name, m.role, m.added_at FROM organisation_members m \
+         JOIN users u ON u.id = m.user_id WHERE m.organisation_id = $1 \
+         ORDER BY m.role = 'owner' DESC, lower(u.name), u.email",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Why a membership change was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemberError {
+    NoSuchUser,
+    AlreadyMember,
+    NotMember,
+    /// An organisation keeps at least one owner (delete it instead).
+    LastOwner,
+}
+
+/// Adds the account of `email` to organisation `id`.
+pub async fn add_member(pool: &PgPool, id: i64, email: &str, role: Role) -> Result<Result<User, MemberError>> {
+    let Some(user) = user_by_email(pool, &email.trim().to_lowercase()).await? else {
+        return Ok(Err(MemberError::NoSuchUser));
+    };
+    let added = sqlx::query(
+        "INSERT INTO organisation_members (organisation_id, user_id, role) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+    )
+    .bind(id)
+    .bind(user.id)
+    .bind(role.as_str())
+    .execute(pool)
+    .await?;
+    Ok(if added.rows_affected() == 1 { Ok(user) } else { Err(MemberError::AlreadyMember) })
+}
+
+/// Locks organisation `id` (membership changes one at a time, so that it never loses its last
+/// owner) and tells whether `user_id` is its only owner.
+async fn lock_last_owner(tx: &mut sqlx::PgConnection, id: i64, user_id: i64) -> Result<Option<(Role, bool)>> {
+    sqlx::query("SELECT 1 FROM organisations WHERE id = $1 FOR UPDATE").bind(id).execute(&mut *tx).await?;
+    let role: Option<String> =
+        sqlx::query_scalar("SELECT role FROM organisation_members WHERE organisation_id = $1 AND user_id = $2")
+            .bind(id)
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(role) = role.as_deref().and_then(Role::parse) else { return Ok(None) };
+    let owners: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM organisation_members WHERE organisation_id = $1 AND role = 'owner'")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    Ok(Some((role, role == Role::Owner && owners == 1)))
+}
+
+pub async fn set_role(pool: &PgPool, id: i64, user_id: i64, role: Role) -> Result<Result<(), MemberError>> {
+    let mut tx = pool.begin().await?;
+    match lock_last_owner(&mut tx, id, user_id).await? {
+        None => return Ok(Err(MemberError::NotMember)),
+        Some((_, true)) if role != Role::Owner => return Ok(Err(MemberError::LastOwner)),
+        Some(_) => {}
+    }
+    sqlx::query("UPDATE organisation_members SET role = $3 WHERE organisation_id = $1 AND user_id = $2")
+        .bind(id)
+        .bind(user_id)
+        .bind(role.as_str())
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Ok(()))
+}
+
+/// Takes `user_id` out of organisation `id` (or they leave it): their computers are no longer
+/// shared with it.
+pub async fn remove_member(pool: &PgPool, id: i64, user_id: i64) -> Result<Result<(), MemberError>> {
+    let mut tx = pool.begin().await?;
+    match lock_last_owner(&mut tx, id, user_id).await? {
+        None => return Ok(Err(MemberError::NotMember)),
+        Some((_, true)) => return Ok(Err(MemberError::LastOwner)),
+        Some(_) => {}
+    }
+    sqlx::query(
+        "DELETE FROM computer_organisations co USING computers c \
+         WHERE co.organisation_id = $1 AND c.id = co.computer_id AND c.user_id = $2",
+    )
+    .bind(id)
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM organisation_members WHERE organisation_id = $1 AND user_id = $2")
+        .bind(id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Ok(()))
+}
+
+/// The computers shared with organisation `id`, with their owners.
+pub async fn organisation_computers(pool: &PgPool, id: i64) -> Result<Vec<SharedComputer>> {
+    Ok(sqlx::query_as(
+        "SELECT c.id, c.user_id, c.name, c.created_at, c.last_seen_at, c.can_host, o.email AS owner_email, \
+         o.name AS owner_name, false AS co_owner \
+         FROM computer_organisations co JOIN computers c ON c.id = co.computer_id JOIN users o ON o.id = c.user_id \
+         WHERE co.organisation_id = $1 ORDER BY lower(o.name), lower(c.name), c.id",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// The organisations computer `computer_id` is shared with.
+pub async fn computer_organisations(pool: &PgPool, computer_id: i64) -> Result<Vec<Organisation>> {
+    Ok(sqlx::query_as(
+        "SELECT g.id, g.name FROM computer_organisations co JOIN organisations g ON g.id = co.organisation_id \
+         WHERE co.computer_id = $1 ORDER BY lower(g.name), g.id",
+    )
+    .bind(computer_id)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Shares `computer` (the caller checked it is the session user's) with organisation `id`; only
+/// one its owner belongs to. False if not a member.
+pub async fn share_with_organisation(pool: &PgPool, computer: &Computer, id: i64) -> Result<bool> {
+    if !computer.can_host {
+        return Ok(false);
+    }
+    // against a concurrent removal of its owner (see lock_last_owner)
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT 1 FROM organisations WHERE id = $1 FOR SHARE").bind(id).execute(&mut *tx).await?;
+    let shared = sqlx::query(
+        "INSERT INTO computer_organisations (computer_id, organisation_id) SELECT $1, $2 \
+         WHERE EXISTS (SELECT 1 FROM organisation_members WHERE organisation_id = $2 AND user_id = $3) \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(computer.id)
+    .bind(id)
+    .bind(computer.user_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    if shared.rows_affected() == 1 {
+        return Ok(true);
+    }
+    // shared already, or not a member
+    Ok(role(pool, id, computer.user_id).await?.is_some())
+}
+
+pub async fn unshare_organisation(pool: &PgPool, computer_id: i64, id: i64) -> Result<bool> {
+    let done = sqlx::query("DELETE FROM computer_organisations WHERE computer_id = $1 AND organisation_id = $2")
+        .bind(computer_id)
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(done.rows_affected() == 1)
 }
 
 // --- device authorization (app sign-in) ---
@@ -948,5 +1245,102 @@ mod tests {
         assert!(allowed_users(&db, desk.id).await.unwrap().is_empty());
         delete_user(&db, owner).await.unwrap();
         delete_user(&db, stranger).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "needs DATABASE_URL"]
+    async fn organisations_share() {
+        let db = connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL")).await.unwrap();
+        migrate(&db).await.unwrap();
+        let tag = crate::auth::random_token()[..8].to_lowercase();
+        let email = |who: &str| format!("{who}-{tag}@test.invalid");
+        let user = |who: &'static str| {
+            let (db, email) = (db.clone(), email(who));
+            async move { create_user(&db, &email, who, None, false).await.unwrap() }
+        };
+        let (founder, boss, staff, owner, outsider) =
+            (user("founder").await, user("boss").await, user("staff").await, user("owner").await, user("outsider").await);
+        let computer = |user: i64, name: &'static str| {
+            let db = db.clone();
+            async move {
+                let id: i64 = sqlx::query_scalar(
+                    "INSERT INTO computers (user_id, machine_id, name, token_hash, can_host) VALUES ($1, $2, $2, $3, true) RETURNING id",
+                )
+                .bind(user)
+                .bind(name)
+                .bind(crate::auth::random_token().into_bytes())
+                .fetch_one(&db)
+                .await
+                .unwrap();
+                own_computer(&db, id, user).await.unwrap().unwrap()
+            }
+        };
+        let desk = computer(owner, "DESK").await;
+        let other = computer(outsider, "OTHER").await;
+
+        let org = create_organisation(&db, "Studio", founder).await.unwrap();
+        assert_eq!(role(&db, org, founder).await.unwrap(), Some(Role::Owner));
+        assert_eq!(add_member(&db, org, "nobody@test.invalid", Role::Member).await.unwrap().err(), Some(MemberError::NoSuchUser));
+        add_member(&db, org, &format!(" {} ", email("boss").to_uppercase()), Role::Owner).await.unwrap().unwrap();
+        add_member(&db, org, &email("staff"), Role::Member).await.unwrap().unwrap();
+        add_member(&db, org, &email("owner"), Role::Member).await.unwrap().unwrap();
+        assert_eq!(add_member(&db, org, &email("staff"), Role::Owner).await.unwrap().err(), Some(MemberError::AlreadyMember));
+        assert_eq!(role(&db, org, staff).await.unwrap(), Some(Role::Member), "adding again changes nothing");
+        assert_eq!(members(&db, org).await.unwrap().iter().filter(|m| m.role() == Role::Owner).count(), 2);
+
+        // only members share, and only their own computers reach the page's checks
+        assert!(!share_with_organisation(&db, &other, org).await.unwrap(), "not a member");
+        assert!(share_with_organisation(&db, &desk, org).await.unwrap());
+        assert!(share_with_organisation(&db, &desk, org).await.unwrap(), "twice is fine");
+        assert_eq!(computer_organisations(&db, desk.id).await.unwrap().iter().map(|o| o.id).collect::<Vec<_>>(), [org]);
+
+        assert_eq!(access(&db, desk.id, owner).await.unwrap(), Some(Access::Owner));
+        assert_eq!(access(&db, desk.id, boss).await.unwrap(), Some(Access::CoOwner));
+        assert_eq!(access(&db, desk.id, staff).await.unwrap(), Some(Access::Allowed));
+        assert_eq!(access(&db, desk.id, outsider).await.unwrap(), None);
+        assert_eq!(access(&db, other.id, boss).await.unwrap(), None);
+
+        // on the allow list too: one entry, and an organisation owner still needs no question
+        allow(&db, &desk, &email("boss")).await.unwrap().unwrap();
+        allow(&db, &desk, &email("staff")).await.unwrap().unwrap();
+        assert_eq!(access(&db, desk.id, boss).await.unwrap(), Some(Access::CoOwner));
+        let shared = |who: i64| {
+            let db = db.clone();
+            async move { shared_with(&db, who).await.unwrap().iter().map(|s| (s.computer.id, s.co_owner)).collect::<Vec<_>>() }
+        };
+        assert_eq!(shared(boss).await, [(desk.id, true)]);
+        assert_eq!(shared(staff).await, [(desk.id, false)]);
+        assert!(shared(owner).await.is_empty(), "not their own");
+        disallow(&db, desk.id, boss).await.unwrap();
+        disallow(&db, desk.id, staff).await.unwrap();
+
+        let list = organisations(&db, staff, false).await.unwrap();
+        assert_eq!(list.iter().map(|o| (o.id, o.role(), o.members, o.computers)).collect::<Vec<_>>(), [(org, Some(Role::Member), 4, 1)]);
+        assert!(organisations(&db, outsider, false).await.unwrap().is_empty());
+        assert!(organisations(&db, outsider, true).await.unwrap().iter().any(|o| o.id == org && o.role().is_none()));
+
+        // at least one owner stays
+        set_role(&db, org, founder, Role::Member).await.unwrap().unwrap();
+        assert_eq!(set_role(&db, org, boss, Role::Member).await.unwrap().err(), Some(MemberError::LastOwner));
+        assert_eq!(remove_member(&db, org, boss).await.unwrap().err(), Some(MemberError::LastOwner));
+        assert_eq!(set_role(&db, org, outsider, Role::Owner).await.unwrap().err(), Some(MemberError::NotMember));
+        assert_eq!(access(&db, desk.id, founder).await.unwrap(), Some(Access::Allowed), "no longer an owner");
+
+        // leaving unshares one's computers
+        remove_member(&db, org, owner).await.unwrap().unwrap();
+        assert!(computer_organisations(&db, desk.id).await.unwrap().is_empty());
+        assert_eq!(access(&db, desk.id, boss).await.unwrap(), None);
+        assert!(shared(staff).await.is_empty());
+
+        // deleting the organisation ends the rest
+        add_member(&db, org, &email("owner"), Role::Member).await.unwrap().unwrap();
+        share_with_organisation(&db, &desk, org).await.unwrap();
+        assert!(delete_organisation(&db, org).await.unwrap());
+        assert_eq!(access(&db, desk.id, staff).await.unwrap(), None);
+        assert!(role(&db, org, boss).await.unwrap().is_none());
+
+        for u in [founder, boss, staff, owner, outsider] {
+            delete_user(&db, u).await.unwrap();
+        }
     }
 }
