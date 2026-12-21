@@ -183,19 +183,20 @@ async fn computers(State(st): State<AppState>, auth: AppAuth) -> ApiResult<Compu
     db::touch_computer(&st.db, auth.computer.id).await?;
     let computers = db::computers_of(&st.db, auth.user.id).await?;
     let shared = db::shared_with(&st.db, auth.user.id).await?;
-    let computer = |c: db::Computer, owner: Option<UserInfo>| Computer {
+    let computer = |c: db::Computer, owner: Option<UserInfo>, co_owner: bool| Computer {
         online: st.is_online(c.id),
         last_seen: c.last_seen_at.map(|t| t.timestamp()),
         id: c.id,
         name: c.name,
         owner,
+        co_owner,
     };
     Ok(Json(Computers {
         // TVs and phones cannot be connected to: not in the apps' lists
-        computers: computers.into_iter().filter(|c| c.can_host).map(|c| computer(c, None)).collect(),
+        computers: computers.into_iter().filter(|c| c.can_host).map(|c| computer(c, None, false)).collect(),
         shared: shared
             .into_iter()
-            .map(|s| computer(s.computer, Some(UserInfo { email: s.owner_email, name: s.owner_name })))
+            .map(|s| computer(s.computer, Some(UserInfo { email: s.owner_email, name: s.owner_name }), s.co_owner))
             .collect(),
     }))
 }

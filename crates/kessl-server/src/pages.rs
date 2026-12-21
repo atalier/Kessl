@@ -1,7 +1,10 @@
 //! HTML pages (server-rendered, no script: the Content-Security-Policy forbids it).
 
 use crate::auth::Session;
-use crate::db::{AllowedUser, Attempt, AttemptStats, Computer, DeviceLogin, SessionReportRow, SessionStats, SharedComputer, User};
+use crate::db::{
+    AllowedUser, Attempt, AttemptStats, Computer, DeviceLogin, Member, Organisation, OrganisationSummary, Role, SessionReportRow,
+    SessionStats, SharedComputer, User,
+};
 use crate::downloads::Download;
 use kessl_proto::server::{QualityPoint, SessionReport, Summary};
 use chrono::{DateTime, Utc};
@@ -27,6 +30,7 @@ fn page(title: &str, session: Option<&Session>, body: Markup) -> Markup {
                         a.brand href="/" { "Kessl" }
                         nav {
                             a href="/" { "Computers" }
+                            a href="/organisations" { "Organisations" }
                             @if s.user.is_admin {
                                 a href="/admin/users" { "Users" }
                                 a href="/admin/connections" { "Connections" }
@@ -255,23 +259,30 @@ pub fn dashboard(
                         }
                     }
                 }
-                p.muted { "Connect from the Kessl app: the person at the computer's screen accepts each session." }
+                p.muted {
+                    "Connect from the Kessl app: the person at the computer's screen accepts each session, unless you \
+                     own an organisation it is shared with."
+                }
             }
             (app_downloads(s, app))
         },
     )
 }
 
+/// What the page of one of the user's computers shows.
+pub struct ComputerPage<'a> {
+    pub computer: &'a Computer,
+    pub online: bool,
+    pub people: &'a [AllowedUser],
+    /// The organisations it is shared with.
+    pub organisations: &'a [Organisation],
+    /// The user's other organisations: it can be shared with them.
+    pub choices: &'a [OrganisationSummary],
+}
+
 /// One of the user's computers and who it is shared with.
-pub fn computer(
-    s: &Session,
-    c: &Computer,
-    online: bool,
-    people: &[AllowedUser],
-    ok: Option<&str>,
-    error: Option<&str>,
-    email: &str,
-) -> Markup {
+pub fn computer(s: &Session, v: &ComputerPage, ok: Option<&str>, error: Option<&str>, email: &str) -> Markup {
+    let c = v.computer;
     let base = format!("/computers/{}", c.id);
     page(
         &c.name,
@@ -282,21 +293,25 @@ pub fn computer(
             (notice(ok, error))
             div.card {
                 dl.facts {
-                    dt { "Status" } dd { @if online { span.badge.ok { "Shared" } } @else { span.muted { "Offline" } } }
+                    dt { "Status" } dd { @if v.online { span.badge.ok { "Shared" } } @else { span.muted { "Offline" } } }
                     dt { "Last seen" } dd { (ago(&c.last_seen_at)) }
                     dt { "Signed in" } dd { (date(&c.created_at)) }
                 }
             }
             div.card {
                 h2 { "Shared with" }
-                p.muted { "They connect from their own account. Someone at the screen accepts each session." }
-                @if people.is_empty() {
-                    p { "Nobody else." }
-                } @else {
+                p.muted {
+                    "They connect from their own account. Someone at the screen accepts each session, except for an \
+                     organisation's owners."
+                }
+                @if v.people.is_empty() && v.organisations.is_empty() {
+                    p { "Nobody." }
+                }
+                @if !v.people.is_empty() {
                     table {
                         thead { tr { th { "Name" } th { "Email" } th { "Added" } th {} } }
                         tbody {
-                            @for p in people {
+                            @for p in v.people {
                                 tr {
                                     td { (p.name) }
                                     td { (p.email) }
@@ -311,12 +326,227 @@ pub fn computer(
                             }
                         }
                     }
+                }
+                @if !v.organisations.is_empty() {
+                    table {
+                        thead { tr { th { "Organisation" } th {} } }
+                        tbody {
+                            @for o in v.organisations {
+                                tr {
+                                    td { a href=(format!("/organisations/{}", o.id)) { (o.name) } }
+                                    td.actions {
+                                        form method="post" action=(format!("{base}/organisations/{}/remove", o.id)) {
+                                            (csrf(s))
+                                            button.link type="submit" { "Remove" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                @if !v.people.is_empty() || !v.organisations.is_empty() {
                     p.muted { "Removing someone does not end a session already started." }
                 }
                 form.stack method="post" action=(format!("{base}/people")) {
                     (csrf(s))
                     label { "Email of their account on this server" input type="email" name="email" value=(email) required; }
                     button.primary type="submit" { "Let them connect" }
+                }
+                @if !v.choices.is_empty() {
+                    form.stack method="post" action=(format!("{base}/organisations")) {
+                        (csrf(s))
+                        label {
+                            "Organisation"
+                            select name="organisation" {
+                                @for o in v.choices { option value=(o.id) { (o.name) } }
+                            }
+                        }
+                        button type="submit" { "Share with it" }
+                    }
+                }
+            }
+        },
+    )
+}
+
+fn role_name(role: Option<Role>) -> &'static str {
+    match role {
+        Some(Role::Owner) => "Owner",
+        Some(Role::Member) => "Member",
+        None => "—",
+    }
+}
+
+/// The user's organisations (every one, for administrators), and creating one.
+pub fn organisations(s: &Session, list: &[OrganisationSummary], ok: Option<&str>, error: Option<&str>, name: &str) -> Markup {
+    page(
+        "Organisations",
+        Some(s),
+        html! {
+            h1 { "Organisations" }
+            (notice(ok, error))
+            @if list.is_empty() {
+                p.muted { "You are in no organisation." }
+            } @else {
+                div.card.flush {
+                    table {
+                        thead { tr { th { "Name" } th { "Your role" } th { "Members" } th { "Computers" } } }
+                        tbody {
+                            @for o in list {
+                                tr {
+                                    td { a href=(format!("/organisations/{}", o.id)) { (o.name) } }
+                                    td { (role_name(o.role())) }
+                                    td { (o.members) }
+                                    td { (o.computers) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            div.card {
+                h2 { "Create an organisation" }
+                p.muted { "You become its owner. Owners add people and connect to its computers without asking." }
+                form.stack method="post" action="/organisations" {
+                    (csrf(s))
+                    label { "Name" input type="text" name="name" value=(name) required maxlength="100"; }
+                    button.primary type="submit" { "Create" }
+                }
+            }
+        },
+    )
+}
+
+/// What an organisation's page shows.
+pub struct OrganisationPage<'a> {
+    pub organisation: &'a Organisation,
+    /// The user's role (None: an administrator who is not a member).
+    pub role: Option<Role>,
+    /// An owner, or an administrator.
+    pub manage: bool,
+    pub members: &'a [Member],
+    pub computers: &'a [SharedComputer],
+}
+
+pub fn organisation(
+    s: &Session,
+    v: &OrganisationPage,
+    online: impl Fn(i64) -> bool,
+    ok: Option<&str>,
+    error: Option<&str>,
+    email: &str,
+) -> Markup {
+    let o = v.organisation;
+    let base = format!("/organisations/{}", o.id);
+    page(
+        &o.name,
+        Some(s),
+        html! {
+            p.crumbs { a href="/organisations" { "Organisations" } " / " (o.name) }
+            h1 { (o.name) }
+            (notice(ok, error))
+            div.card {
+                h2 { "Members" }
+                p.muted { "Owners manage the organisation and connect without asking. Members wait for someone at the screen to accept." }
+                table {
+                    thead { tr { th { "Name" } th { "Email" } th { "Role" } th { "Added" } @if v.manage { th {} } } }
+                    tbody {
+                        @for m in v.members {
+                            tr {
+                                td { (m.name) @if m.user_id == s.user.id { " " span.muted { "(you)" } } }
+                                td { (m.email) }
+                                td { (role_name(Some(m.role()))) }
+                                td.muted { (date(&m.added_at)) }
+                                @if v.manage {
+                                    td.actions {
+                                        form method="post" action=(format!("{base}/members/{}/role", m.user_id)) {
+                                            (csrf(s))
+                                            @if m.role() == Role::Owner {
+                                                input type="hidden" name="role" value="member";
+                                                button.link type="submit" { "Make member" }
+                                            } @else {
+                                                input type="hidden" name="role" value="owner";
+                                                button.link type="submit" { "Make owner" }
+                                            }
+                                        }
+                                        @if m.user_id != s.user.id {
+                                            form method="post" action=(format!("{base}/members/{}/remove", m.user_id)) {
+                                                (csrf(s))
+                                                button.link type="submit" { "Remove" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                @if v.manage {
+                    form.grid method="post" action=(format!("{base}/members")) {
+                        (csrf(s))
+                        label { "Email of their account on this server" input type="email" name="email" value=(email) required; }
+                        label {
+                            "Role"
+                            select name="role" {
+                                option value="member" selected { "Member" }
+                                option value="owner" { "Owner" }
+                            }
+                        }
+                        div { button.primary type="submit" { "Add" } }
+                    }
+                }
+            }
+            div.card {
+                h2 { "Computers" }
+                p.muted { "Each member shares their own computers from the computer's page." }
+                @if v.computers.is_empty() {
+                    p { "None yet." }
+                } @else {
+                    table {
+                        thead { tr { th { "Name" } th { "Owner" } th { "Status" } } }
+                        tbody {
+                            @for c in v.computers {
+                                tr {
+                                    td { (c.computer.name) }
+                                    td { (c.owner_name) " " span.muted { (c.owner_email) } }
+                                    td {
+                                        @if online(c.computer.id) { span.badge.ok { "Shared" } } @else { span.muted { "Offline" } }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            @if v.manage {
+                div.card {
+                    h2 { "Name" }
+                    form.stack method="post" action=(format!("{base}/rename")) {
+                        (csrf(s))
+                        label { "Name" input type="text" name="name" value=(o.name) required maxlength="100"; }
+                        button type="submit" { "Rename" }
+                    }
+                }
+            }
+            @if v.role.is_some() {
+                div.card {
+                    h2 { "Leave" }
+                    p.muted { "Your computers are no longer shared with it." }
+                    form method="post" action=(format!("{base}/members/{}/remove", s.user.id)) {
+                        (csrf(s))
+                        button type="submit" { "Leave " (o.name) }
+                    }
+                }
+            }
+            @if v.manage {
+                div.card.danger-zone {
+                    h2 { "Delete" }
+                    form.stack method="post" action=(format!("{base}/delete")) {
+                        (csrf(s))
+                        label.check { input type="checkbox" name="confirm" required; "Delete " (o.name) " for every member" }
+                        button.danger type="submit" { "Delete organisation" }
+                    }
                 }
             }
         },

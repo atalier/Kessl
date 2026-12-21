@@ -87,8 +87,9 @@ pub struct Me {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Computers {
     pub computers: Vec<Computer>,
-    /// Computers of other accounts that put this one on their allow list (the person at their
-    /// screen accepts each session). Missing from older servers; older apps ignore it.
+    /// Computers of other accounts shared with this one: through their allow list or an
+    /// organisation. The person at their screen accepts each session, unless
+    /// [`Computer::co_owner`]. Missing from older servers; older apps ignore it.
     #[serde(default)]
     pub shared: Vec<Computer>,
 }
@@ -104,6 +105,10 @@ pub struct Computer {
     /// The computer's account, when it is not the caller's own (see [`Computers::shared`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<UserInfo>,
+    /// A shared computer this account connects to without the question: it owns an
+    /// organisation the computer is shared with. Missing (false) from older servers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub co_owner: bool,
 }
 
 // `POST /api/v1/logout`: forgets the calling app's token (empty answer).
