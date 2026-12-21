@@ -103,6 +103,7 @@ pub async fn run(
     }
     let cc = match &cfg.target {
         crate::Target::Link(link) => kessl_net::endpoint::connect(link).await?,
+        crate::Target::Code(code) => kessl_net::endpoint::connect(&kessl_net::lan::find(code).await?).await?,
         crate::Target::Computer { server, token, computer_id } => {
             // KESSL_FORCE_RELAY: skip direct attempts (to test the relay)
             let force_relay = std::env::var_os("KESSL_FORCE_RELAY").is_some();
@@ -149,7 +150,7 @@ pub async fn run(
     let quality = quality.inspect(|slot| {
         let host_computer_id = match &cfg.target {
             crate::Target::Computer { computer_id, .. } => Some(*computer_id),
-            crate::Target::Link(_) => None,
+            crate::Target::Link(_) | crate::Target::Code(_) => None,
         };
         let meta = quality::Meta {
             host_name: welcome.host_name.clone(),

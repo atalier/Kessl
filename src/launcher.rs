@@ -1,7 +1,7 @@
 //! The launcher window (`kessl` without arguments), in three tabs: **Remote access** (the
 //! account's computers, through the kessl server, and letting them reach this one), **Local
-//! network** (links: connect with one, recent hosts, and letting people on this network connect
-//! with this computer's link) and **Settings**. Sessions run in this process: a client session on its own thread (its windows
+//! network** (links and one-time codes: connect with one, recent hosts, and letting people on this
+//! network connect with this computer's link or a code) and **Settings**. Sessions run in this process: a client session on its own thread (its windows
 //! have their own message loop), the host on a tokio runtime. Server calls block: they run on
 //! threads of their own.
 
@@ -54,17 +54,19 @@ enum Tab {
     Settings,
 }
 
-/// What this computer lets in: the account's computers through the server (`remote`), and
-/// anyone on this network holding its link (`link`). The host runs while either is on.
+/// What this computer lets in: the account's computers through the server (`remote`), anyone on
+/// this network holding its link (`link`), and whoever has a one-time code (`codes`, while one
+/// waits or its guest is connected). The host runs while any is on.
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 struct Sharing {
     remote: bool,
     link: bool,
+    codes: bool,
 }
 
 impl Sharing {
     fn any(self) -> bool {
-        self.remote || self.link
+        self.remote || self.link || self.codes
     }
 }
 
@@ -95,6 +97,9 @@ struct ServiceUi {
     /// The service's link, when it accepts it and shares with this user's identity (they
     /// installed it).
     link: Option<ShareLink>,
+    /// A one-time code asked of the service's host, once it answered.
+    code: Option<Result<String, String>>,
+    code_pending: bool,
 }
 
 impl Default for ServiceUi {
@@ -108,6 +113,8 @@ impl Default for ServiceUi {
             asking: false,
             asked: None,
             link: None,
+            code: None,
+            code_pending: false,
         }
     }
 }
@@ -129,6 +136,7 @@ fn service_status() -> (Result<service::AgentStatus, String>, Option<ShareLink>)
     let status = match service::ask(&service::Request::Status) {
         Ok(service::Reply::Status(s)) => s,
         Ok(service::Reply::Refused(why)) => return (Err(why), None),
+        Ok(_) => return (Err("unexpected answer from the service's host".into()), None),
         Err(e) => return (Err(format!("{e:#}")), None),
     };
     let dir = kessl_net::identity::default_config_dir();
@@ -206,6 +214,11 @@ struct Launcher {
     update: Arc<Mutex<UpdateUi>>,
     /// What the Restart Manager starts after an update: hosting or not.
     restart_as: Option<bool>,
+    /// One-time codes of the hosts this launcher runs (kept from one host to the next).
+    codes: Arc<kessl_net::lan::CodeBook>,
+    /// The code shown, and when it was made.
+    code: Option<(String, Instant)>,
+    code_error: Option<String>,
 }
 
 /// Tray menu entries.
@@ -264,6 +277,9 @@ pub fn run(open: Option<String>, start: Start) -> Result<()> {
         copied: None,
         account: AccountUi::default(),
         service: Arc::default(),
+        codes: Arc::default(),
+        code: None,
+        code_error: None,
     };
     let options = kessl_ui::app::Options { tray: Some("Kessl".into()), hidden: background };
     kessl_ui::app::run_with("Kessl", (540.0, 720.0), options, |ui, frame| app.ui(ui, frame))?;
@@ -425,6 +441,15 @@ impl Launcher {
     }
 
     fn connect(&mut self, ctx: &egui::Context, link: &str) {
+        if !link.trim().starts_with(crate::protocol::PREFIX)
+            && let Some(code) = kessl_net::lan::normalize_code(link)
+        {
+            // the link it finds works once: not saved
+            self.pending = None;
+            let label = "the computer with this code".to_string();
+            self.start_session(ctx, label, move || Ok(kessl_client::Target::Code(code)));
+            return;
+        }
         let link = match ShareLink::parse(link.trim()) {
             Ok(l) => l,
             Err(e) => {
@@ -521,6 +546,12 @@ impl Launcher {
         if wanted == self.started {
             return;
         }
+        // codes only need a host running: one that runs already keeps its guests
+        if self.started.any() && wanted.any() && (wanted.remote, wanted.link) == (self.started.remote, self.started.link) {
+            self.started = wanted;
+            self.host.lock().unwrap().running.codes = wanted.codes;
+            return;
+        }
         if let Some(stop) = self.stop_host.take() {
             let _ = stop.send(());
         }
@@ -550,7 +581,7 @@ impl Launcher {
             allow_input: true,
             files: kessl_host::FileAccess::Here,
             server: None,
-            codes: Default::default(),
+            codes: self.codes.clone(),
             confirm: Some(crate::confirm::here(false)),
         };
         let acc = self.store.account.clone().filter(|_| wanted.remote);
@@ -654,6 +685,14 @@ impl Launcher {
             self.sharing.remote = true;
         }
         self.host_failed();
+        // a code used, expired or cancelled, and its guest gone: no more hosting for codes
+        if self.sharing.codes && self.codes.is_empty() && self.host.lock().unwrap().guests.is_empty() {
+            self.sharing.codes = false;
+        }
+        if self.sharing.codes {
+            // codes expire without anything else happening
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
         self.apply_sharing(ctx);
         if frame.close_requested() {
             if self.store.quit_on_close {
@@ -937,8 +976,8 @@ impl Launcher {
     // Local network: links
 
     fn local_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        section(ui, "CONNECT WITH A LINK");
-        hint(ui, "Paste the link someone gave you to their computer.");
+        section(ui, "CONNECT WITH A LINK OR A CODE");
+        hint(ui, "Paste the link to someone's computer, or type the one-time code they read out.");
         ui.add_space(4.0);
         let busy = self.busy();
         ui.horizontal(|ui| {
@@ -946,7 +985,7 @@ impl Launcher {
             let edit = ui.add_enabled(
                 !busy,
                 egui::TextEdit::singleline(&mut self.link)
-                    .hint_text("kessl://…")
+                    .hint_text("kessl://…  or  XXXX-XXXX-XX")
                     .desired_width(width)
                     .margin(egui::Margin::symmetric(8, 8)),
             );
@@ -961,6 +1000,7 @@ impl Launcher {
         section(ui, "THIS COMPUTER");
         if self.service_installed() {
             self.service_link_ui(ui, ctx);
+            self.code_ui(ui, ctx);
             return;
         }
         let (running, ready, link, guests, error) = {
@@ -1003,7 +1043,108 @@ impl Launcher {
         if let Some(e) = error {
             ui.label(RichText::new(e).color(style::DANGER));
         }
+        self.code_ui(ui, ctx);
         self.confirm_local_ui(ctx);
+    }
+
+    /// One-time codes: read out to someone on this network, who types it in Kessl. Made by this
+    /// launcher's host, or by the service's when it shares this computer.
+    fn code_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let service = self.service_installed();
+        ui.add_space(10.0);
+        ui.label(RichText::new("One-time code").strong());
+        let answer = self.service.lock().unwrap().code.take();
+        match answer {
+            Some(Ok(code)) => self.code = Some((code, Instant::now())),
+            Some(Err(e)) => self.code_error = Some(e),
+            None => {}
+        }
+        // used, expired or cancelled (the service's: until it expires)
+        let gone = self.code.as_ref().is_some_and(|(_, at)| {
+            at.elapsed() >= kessl_net::lan::CODE_LIFETIME || (!service && self.codes.is_empty())
+        });
+        if gone {
+            self.code = None;
+        }
+        match self.code.clone() {
+            None => {
+                let pending = self.service.lock().unwrap().code_pending;
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!pending, primary_button("Get a code").min_size(Vec2::new(150.0, 32.0))).clicked() {
+                        self.code_error = None;
+                        if service {
+                            self.ask_service_code(ctx);
+                        } else {
+                            self.code = Some((self.codes.create(), Instant::now()));
+                            self.sharing.codes = true;
+                            self.apply_sharing(ctx);
+                        }
+                    }
+                    if pending {
+                        ui.spinner();
+                    }
+                });
+                hint(ui, "Lets one person on this network see and control this computer: they type the code in Kessl, within 10 minutes.");
+            }
+            Some((code, at)) => {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&code).monospace().size(26.0).strong().color(Color32::WHITE));
+                    ui.add_space(8.0);
+                    if ui.button("Copy").clicked() {
+                        kessl_ui::clipboard::set_text(&code);
+                        self.copied = Some(Instant::now());
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.code = None;
+                        if service {
+                            std::thread::spawn(|| {
+                                if let Err(e) = service::ask(&service::Request::Revoke) {
+                                    tracing::warn!("cannot cancel the service's code: {e:#}");
+                                }
+                            });
+                        } else {
+                            self.codes.revoke_all();
+                        }
+                    }
+                    self.copied_ui(ui, ctx);
+                });
+                let left = kessl_net::lan::CODE_LIFETIME.saturating_sub(at.elapsed()).as_secs();
+                hint(ui, &format!("Read it out to the person connecting: it works once, for {}:{:02} more.", left / 60, left % 60));
+                ctx.request_repaint_after(Duration::from_secs(1));
+            }
+        }
+        if !service {
+            let (running, guests) = {
+                let h = self.host.lock().unwrap();
+                (h.running, h.guests.clone())
+            };
+            // the link's part shows them otherwise
+            if running.codes && !running.link {
+                guests_ui(ui, &guests);
+            }
+        }
+        if let Some(e) = &self.code_error {
+            ui.label(RichText::new(e).color(style::DANGER));
+        }
+    }
+
+    /// Asks the service's host for a one-time code (on a thread: it may wait).
+    fn ask_service_code(&self, ctx: &egui::Context) {
+        let service = self.service.clone();
+        service.lock().unwrap().code_pending = true;
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let code = match service::ask(&service::Request::Code) {
+                Ok(service::Reply::Code(code)) => Ok(code),
+                Ok(service::Reply::Refused(why)) => Err(why),
+                Ok(_) => Err("The Kessl service runs an older version: update Kessl to get codes from it.".into()),
+                Err(e) => Err(format!("Cannot get a code from the Kessl service: {e:#}")),
+            };
+            let mut s = service.lock().unwrap();
+            s.code = Some(code);
+            s.code_pending = false;
+            ctx.request_repaint();
+        });
     }
 
     /// The warning before local hosting starts.

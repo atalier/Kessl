@@ -30,8 +30,9 @@ Starting Kessl opens the **launcher** window, in three tabs:
 
 - **Remote access**: sign in to a server, connect to any of your computers, **Enable hosting**
   so that they can connect to this one, and **Host when Kessl starts**.
-- **Local network**: paste a `kessl://` link, the computers you connected to with one (their
-  links are stored encrypted for your Windows user), and **Enable local hosting**.
+- **Local network**: paste a `kessl://` link or type a one-time code, the computers you
+  connected to with a link (their links are stored encrypted for your Windows user), **Enable
+  local hosting**, and **Get a code**.
 - **Settings**: the client stream (the most bitrate, the frame rate, the codec, whether to lower the
   bitrate on a slow network, control or watch only, every display at once, fullscreen),
   startup, the notification area, and whether reports are sent.
@@ -47,7 +48,8 @@ when I close this window** to quit when the window closes.
 Through a server, **your own computers connect**: those signed in to the same account. Other
 people connect only if you put their account on your computer's list, and only once someone at
 your computer's screen accepts. Nothing a stranger could copy, such as a link, opens your
-computer through a server. A share link on your own network is something you turn on.
+computer through a server. On your own network, a one-time code lets one person in, once, and
+a share link is something you turn on.
 
 ### Your computers
 
@@ -92,6 +94,26 @@ Every member shares their own computers this way: nobody else can share yours.
 - An organisation keeps at least one owner: make someone else owner before you leave, or
   delete it.
 - Server administrators can manage every organisation.
+
+### One-time code
+
+To let someone on the same network in once, with no account and no link to send: in the **Local
+network** tab, click **Get a code** (or run `kessl-cli host --code`). Read the code out, such as
+`7KQ2-M9XD-4T`. They type it in Kessl: the desktop app's **Local network** tab, **Connect with a
+code** on the Android TV app, or `kessl-cli connect --code 7KQ2-M9XD-4T`. Kessl finds the
+computer that has this code on the network and connects to it. **Whoever has the code can see
+and control the computer**.
+
+- A code works **once**, within **10 minutes**, and only on the computer's local network (the
+  same subnet). The case and the dashes do not matter.
+- **Cancel** revokes it. A session it let in goes on until it ends.
+- The computer answers on the network (UDP 9419) only while a code is waiting, so nobody can
+  find it otherwise. If it was not hosting, Kessl hosts just for the code, and stops once the
+  code is used or expired and the guest has left.
+- With the Kessl service installed, the code comes from the service, so the guest can reach the
+  sign-in screen too. Only the user at the computer's screen gets one (`kessl-cli service code`
+  from that session).
+- Nothing is saved on the guest's side: to connect again, they need a new code.
 
 ### Share link
 
@@ -257,6 +279,9 @@ computer (`%LOCALAPPDATA%\kessl\crashes`, the last 5): you can send it by hand.
 - **Logs.** The launcher writes to `%LOCALAPPDATA%\kessl\kessl.log`; a command started without a
   terminal writes to `%LOCALAPPDATA%\kessl\kessl-<command>.log`. The service writes to
   `%ProgramFiles%\Kessl\service\` (administrators only).
+- **"No computer on this network has this code".** Check the code; it works once, for 10
+  minutes. Both computers must be on the same network, and not on a guest Wi-Fi that keeps
+  devices apart. A VPN on either computer can take the probe elsewhere.
 - **Cannot connect with a link.** The host must accept its share link (**Accept the share
   link**). Across the internet, sign in to the same server on both computers instead (then
   nothing needs forwarding), or forward UDP 9420 to the host.

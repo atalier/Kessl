@@ -449,107 +449,6 @@ pub fn token_id(token: &str) -> String {
     hex::encode(&ctx.finish().as_ref()[..16])
 }
 
-/// One-time codes stay valid this long (and work once).
-pub const CODE_LIFETIME: Duration = Duration::from_secs(600);
-/// Crockford's base 32: no I, L, O, U (read as 1, 1, 0, V).
-const CODE_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-const CODE_LEN: usize = 10;
-
-/// A new one-time code: 50 random bits, shown as `XXXX-XXXX-XX`.
-pub fn new_code() -> String {
-    use ring::rand::SecureRandom;
-    let mut bytes = [0u8; CODE_LEN];
-    ring::rand::SystemRandom::new().fill(&mut bytes).expect("system random");
-    let code: String = bytes.iter().map(|b| CODE_ALPHABET[(b & 31) as usize] as char).collect();
-    format_code(&code)
-}
-
-/// `XXXXXXXXXX` as `XXXX-XXXX-XX`.
-pub fn format_code(code: &str) -> String {
-    format!("{}-{}-{}", &code[..4], &code[4..8], &code[8..])
-}
-
-/// A code as typed (any case, dashes and spaces, O for 0...): its 10 characters, or None.
-pub fn normalize_code(input: &str) -> Option<String> {
-    let code: String = input
-        .chars()
-        .filter(|c| !matches!(c, '-' | ' ' | '\u{a0}'))
-        .map(|c| match c.to_ascii_uppercase() {
-            'O' => '0',
-            'I' | 'L' => '1',
-            'U' => 'V',
-            c => c,
-        })
-        .collect();
-    (code.len() == CODE_LEN && code.bytes().all(|b| CODE_ALPHABET.contains(&b))).then_some(code)
-}
-
-/// What a guest sends the host for `code`: bound to the host certificate it sees, so a machine
-/// in the middle (another certificate) could not use it with the real host.
-pub fn code_token(code: &str, host_fingerprint: &str) -> String {
-    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
-    ctx.update(b"kessl code token\0");
-    ctx.update(code.as_bytes());
-    ctx.update(b"\0");
-    ctx.update(host_fingerprint.to_ascii_lowercase().as_bytes());
-    hex::encode(ctx.finish().as_ref())
-}
-
-/// A host's one-time codes: made on demand, each valid once for [`CODE_LIFETIME`]. Guests
-/// connecting straight to the host prove them ([`code_token`]); they never go through a server.
-#[derive(Default)]
-pub struct CodeBook {
-    codes: Mutex<Vec<(String, Instant)>>,
-}
-
-impl std::fmt::Debug for CodeBook {
-    // no codes in logs
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "CodeBook({} codes)", self.codes.lock().unwrap().len())
-    }
-}
-
-impl CodeBook {
-    /// A new code (shown as `XXXX-XXXX-XX`), valid once for [`CODE_LIFETIME`].
-    pub fn create(&self) -> String {
-        let shown = new_code();
-        let code = normalize_code(&shown).expect("a code we made");
-        let mut codes = self.codes.lock().unwrap();
-        codes.retain(|(_, at)| at.elapsed() < CODE_LIFETIME);
-        codes.push((code, Instant::now()));
-        shown
-    }
-
-    /// Ends every code not used yet.
-    pub fn revoke_all(&self) {
-        self.codes.lock().unwrap().clear();
-    }
-
-    /// Codes not used yet, and still valid.
-    pub fn len(&self) -> usize {
-        let mut codes = self.codes.lock().unwrap();
-        codes.retain(|(_, at)| at.elapsed() < CODE_LIFETIME);
-        codes.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// True (once) if `token` is a guest's proof of a valid code, for the host certificate
-    /// `fingerprint`.
-    pub fn take(&self, token: &str, fingerprint: &str) -> bool {
-        let mut codes = self.codes.lock().unwrap();
-        codes.retain(|(_, at)| at.elapsed() < CODE_LIFETIME);
-        let Some(i) = codes.iter().position(|(c, _)| ring_constant_time_eq(code_token(c, fingerprint).as_bytes(), token.as_bytes()))
-        else {
-            return false;
-        };
-        codes.remove(i);
-        true
-    }
-}
-
 async fn await_route(rdv: &mut Rendezvous) -> Result<(u64, String, String, String, Vec<SocketAddr>)> {
     loop {
         match rdv.recv().await {
@@ -710,26 +609,6 @@ async fn reach_host(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn codes() {
-        let shown = new_code();
-        assert_eq!(shown.len(), 12);
-        let code = normalize_code(&shown).unwrap();
-        assert_eq!(normalize_code(&shown.to_lowercase().replace('-', " ")).as_deref(), Some(code.as_str()));
-        assert_eq!(normalize_code("o1il-uvwx-yz").as_deref(), Some("0111VVWXYZ"));
-        assert_eq!(normalize_code("abc"), None);
-        let book = CodeBook::default();
-        let shown = book.create();
-        let code = normalize_code(&shown).unwrap();
-        let fp = "ab".repeat(32);
-        assert_eq!(book.len(), 1);
-        assert!(!book.take(&code_token(&code, &"cd".repeat(32)), &fp), "bound to the certificate");
-        assert!(!book.take(&code, &fp), "the code itself is not the token");
-        assert!(book.take(&code_token(&code, &fp), &fp));
-        assert!(!book.take(&code_token(&code, &fp), &fp), "once");
-        assert!(book.is_empty());
-    }
 
     #[test]
     fn token_ids() {

@@ -11,8 +11,8 @@
 //!
 //! Files are never touched as LocalSystem: the host relays a guest's file transfer to a
 //! process it starts as the user signed in at the screen (`kessl service files`), and has
-//! none to offer at the sign-in screen. The user at the screen asks the host for its state on a
-//! local pipe (`\\.\pipe\kessl-service`).
+//! none to offer at the sign-in screen. The user at the screen asks the host for its state, and
+//! for one-time codes, on a local pipe (`\\.\pipe\kessl-service`).
 //!
 //! `kessl service install` (administrator) copies the program to `%ProgramFiles%\kessl`
 //! (a LocalSystem service must not run a program its users can replace), and gives the service
@@ -951,8 +951,9 @@ pub fn agent() -> Result<()> {
             }
         })
     };
+    let codes = Arc::new(kessl_net::lan::CodeBook::default());
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).thread_name("kessl-net").enable_all().build()?;
-    runtime.spawn(serve_control(status));
+    runtime.spawn(serve_control(status, codes.clone()));
     let open_files: kessl_host::OpenFiles = Arc::new(|guest| Box::pin(async move { open_files(guest).await }));
     runtime.block_on(kessl_host::serve(
         kessl_host::HostConfig {
@@ -966,7 +967,7 @@ pub fn agent() -> Result<()> {
             allow_input: !config.view_only,
             files: kessl_host::FileAccess::Delegate(open_files),
             server,
-            codes: Default::default(),
+            codes,
             confirm: Some(confirm(config.view_only)),
         },
         events,
@@ -1200,12 +1201,19 @@ pub struct AgentStatus {
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Request {
     Status,
+    /// A one-time code, for a guest on the local network.
+    Code,
+    /// Ends the codes not used yet.
+    Revoke,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Reply {
     Status(AgentStatus),
     Refused(String),
+    /// Shown as `XXXX-XXXX-XX`.
+    Code(String),
+    Done,
 }
 
 /// The control pipe: LocalSystem, administrators and its owner (the host) may do anything;
@@ -1238,8 +1246,8 @@ fn control_pipe(first: bool) -> Result<tokio::net::windows::named_pipe::NamedPip
     }
 }
 
-/// Answers the user at the computer's screen (the launcher, `kessl-cli service status`).
-async fn serve_control(status: Arc<Mutex<AgentStatus>>) {
+/// Answers the user at the computer's screen (the launcher, `kessl-cli service status|code`).
+async fn serve_control(status: Arc<Mutex<AgentStatus>>, codes: Arc<kessl_net::lan::CodeBook>) {
     let session = own_session();
     let mut next: Option<tokio::net::windows::named_pipe::NamedPipeServer> = None;
     // the first instance makes the pipe ours: retried while another process holds the name
@@ -1268,9 +1276,9 @@ async fn serve_control(status: Arc<Mutex<AgentStatus>>) {
         // the next instance before answering, so that the pipe keeps existing (made again by
         // the loop if this fails)
         next = control_pipe(false).ok();
-        let status = status.clone();
+        let (status, codes) = (status.clone(), codes.clone());
         tokio::spawn(async move {
-            if let Err(e) = answer(pipe, session, &status).await {
+            if let Err(e) = answer(pipe, session, &status, &codes).await {
                 tracing::debug!("{CONTROL_PIPE}: {e:#}");
             }
         });
@@ -1281,6 +1289,7 @@ async fn answer(
     pipe: tokio::net::windows::named_pipe::NamedPipeServer,
     session: u32,
     status: &Mutex<AgentStatus>,
+    codes: &kessl_net::lan::CodeBook,
 ) -> Result<()> {
     use std::os::windows::io::AsRawHandle;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
@@ -1297,6 +1306,14 @@ async fn answer(
     } else {
         match serde_json::from_str::<Request>(line.trim())? {
             Request::Status => Reply::Status(status.lock().unwrap().clone()),
+            Request::Code => {
+                tracing::info!("one-time code made for the user at the screen");
+                Reply::Code(codes.create())
+            }
+            Request::Revoke => {
+                codes.revoke_all();
+                Reply::Done
+            }
         }
     };
     let mut out = serde_json::to_vec(&reply)?;
@@ -1334,7 +1351,12 @@ pub fn ask(request: &Request) -> Result<Reply> {
     line.push(b'\n');
     pipe.write_all(&line)?;
     let mut answer = String::new();
-    std::io::BufReader::new(pipe).read_line(&mut answer)?;
+    // an older service closes the pipe on a request it does not know
+    let read = std::io::BufReader::new(pipe).read_line(&mut answer);
+    if matches!(read, Ok(0)) || read.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe) {
+        bail!("the Kessl service did not answer: it may run an older version of Kessl, update it");
+    }
+    read?;
     serde_json::from_str(answer.trim()).context("unexpected answer from the service's host")
 }
 
@@ -1345,8 +1367,9 @@ mod tests {
     #[test]
     fn control_pipe_answers_the_user_at_the_screen() {
         let status = Arc::new(Mutex::new(AgentStatus { fingerprint: "ab".repeat(32), ..Default::default() }));
+        let codes = Arc::new(kessl_net::lan::CodeBook::default());
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
-        runtime.spawn(serve_control(status.clone()));
+        runtime.spawn(serve_control(status.clone(), codes.clone()));
         let ask = |request| {
             for _ in 0..100 {
                 match super::ask(&request) {
@@ -1362,6 +1385,11 @@ mod tests {
         status.lock().unwrap().share_link = true;
         let Reply::Status(s) = ask(Request::Status) else { panic!("not a status") };
         assert!(s.share_link);
+        let Reply::Code(code) = ask(Request::Code) else { panic!("not a code") };
+        assert!(kessl_net::lan::normalize_code(&code).is_some());
+        assert_eq!(codes.len(), 1);
+        assert!(matches!(ask(Request::Revoke), Reply::Done));
+        assert!(codes.is_empty());
     }
 
     #[test]

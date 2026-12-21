@@ -40,6 +40,8 @@ pub enum Target {
     /// A computer of the account this app is signed in to, through its kessl server (NAT
     /// traversal, relay).
     Computer { server: kessl_proto::server::ServerInfo, token: String, computer_id: i64 },
+    /// The computer on the local network that made this one-time code (`XXXX-XXXX-XX`).
+    Code(String),
 }
 
 impl std::fmt::Debug for Target {
@@ -48,6 +50,7 @@ impl std::fmt::Debug for Target {
         match self {
             Self::Link(l) => write!(f, "Link({}:{})", l.host, l.port),
             Self::Computer { server, computer_id, .. } => write!(f, "Computer({computer_id} via {})", server.rendezvous_host),
+            Self::Code(_) => f.write_str("Code"),
         }
     }
 }

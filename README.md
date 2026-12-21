@@ -17,8 +17,8 @@ you can also self-host.
 - **End-to-end encrypted.** Even when relayed, the server only sees encrypted packets.
 - **Safe by default.** Through a server, your own computers connect, and other accounts only
   if you share with them and someone at the screen accepts (an organisation's owners excepted).
-  Nothing a stranger could copy, such as a link, opens yours. A share link on your own network is
-  an explicit choice.
+  Nothing a stranger could copy, such as a link, opens yours. On your own network, a one-time
+  code lets one person in once, and a share link is an explicit choice.
 - **Unattended access.** Reach your own computers at any time, sign-in screen and UAC prompts
   included.
 - **Everything you expect:** sound, clipboard, file transfer, several monitors, gamepads (Xbox
@@ -66,6 +66,12 @@ it under **Shared with you**, and each time they connect, the person at the comp
 accepts or refuses. To share with a team, create an organisation on the web page and share the
 computer with it: its owners connect without the question, its members like anyone else.
 
+### A one-time code, on your own network
+
+To let someone in once, with no account: in the **Local network** tab, click **Get a code** and
+read it out. They type it in Kessl on a computer or an Android TV on the same network, and
+connect. A code works once, within 10 minutes.
+
 ### A share link, on your own network
 
 Off by default. In the **Local network** tab, click **Enable local hosting** and confirm, then
@@ -103,7 +109,9 @@ Kessl installs `kessl-cli`, to script it from a terminal:
 ```
 kessl-cli host                         # share this computer with your other computers
 kessl-cli host --share-link            # also accept its share link, and print it
+kessl-cli host --code                  # print a one-time code for someone on this network
 kessl-cli connect "kessl://…"          # connect with a link
+kessl-cli connect --code 7KQ2-M9XD-4T  # connect with a one-time code
 kessl-cli login                        # sign in to relay.kessl.app (or: kessl-cli login kessl.example.org)
 kessl-cli computers                    # list your computers
 kessl-cli connect --computer DESKTOP-PC
@@ -134,7 +142,8 @@ See **[deploy/README.md](deploy/README.md)** for ports, configuration, TLS and s
 
 | Port | Where | For |
 |---|---|---|
-| UDP 9420 | host | direct connections with a share link (forward it only to use a link across the internet) |
+| UDP 9420 | host | direct connections with a share link or a one-time code (forward it only to use a link across the internet) |
+| UDP 9419 | host | finding the computer that gave a one-time code, on the local network, only while a code is waiting |
 | TCP 8080 | server | web administration and app API, behind a TLS reverse proxy |
 | UDP 9421 | server | rendezvous |
 | UDP 9422–9471 | server | relay, one port per relayed session |
