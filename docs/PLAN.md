@@ -57,8 +57,8 @@ GUEST   kyproto video endpoint ◄───────────────�
 - **Security**: the host has a self-signed certificate, which guests pin by its SHA-256
   fingerprint, and checks a token from each guest: a one-time token from the server (for a
   computer of the account or of an organisation it owns, or an account the computer is shared
-  with once the person at the screen accepted), or the share link's access token when the
-  host's user accepts links (off by default).
+  with once the person at the screen accepted), the share link's access token when the
+  host's user accepts links (off by default), or a token derived from a one-time code.
 
 ## Connecting across the internet
 
@@ -108,6 +108,23 @@ message saying why), ignores the share ids old hosts register, and tells apps it
 codes. Share links are direct only (`kessl://host:9420/?k=<token>&fp=<host fp>`), and accepted
 only when the host's user turns them on.
 
+**One-time codes, on the local network.** A code is 10 characters of Crockford's base 32 (50
+bits), valid 10 minutes, used once, at most 8 waiting. The guest finds its host without a
+server:
+
+- While a code is waiting, and only then, the host answers on UDP 9419 (bound to its own IPv4
+  bind address): to `KESSL-FIND 1` probes from its own IPv4 subnets, `KESSL-HERE 1` and JSON
+  `{name, port, fingerprint, tags}`. The guest broadcasts the probe on each interface (and to
+  127.0.0.1) three times, 500 ms apart, and waits 2 s.
+- `key = PBKDF2-HMAC-SHA256(code, "kessl code\0" + fingerprint, 100 000)`. The reply carries
+  `tag = HMAC(key, "kessl code tag")` for each waiting code. The guest keeps the host whose tag
+  matches, so a device posing as the host would need the code, and pins its fingerprint. It
+  then sends `token = HMAC(key, "kessl code token")` as its access token. The token is bound to
+  the fingerprint, so a captured token is no use with another host. Guessing the code offline
+  from a tag means 2^50 PBKDF2 rounds, far beyond its 10 minutes.
+- The host derives each code's token and tag once. Checking a token is a constant-time
+  comparison, so a flood of attempts costs it no PBKDF2.
+
 ## Unattended access
 
 - **Sharing at sign-in**: Kessl starts in the notification area from the user's `Run` key.
@@ -123,7 +140,8 @@ only when the host's user turns them on.
 - Keyboard, mouse (absolute and relative), pointer shape, clipboard, gamepads with vibration,
   sound.
 - Accounts with single sign-on, rendezvous, hole punching and relay; share links on the local
-  network (off by default).
+  network (off by default); one-time codes on the local network, for guests without an account
+  (the Android TV app included).
 - Other accounts of the same server, per computer, with a question to the person at the screen.
 - Organisations: their owners connect to the computers shared with them without the question.
 - Adaptive bitrate and frame skipping.
@@ -143,8 +161,6 @@ Not in a fixed order; contributions are welcome on any of these.
 
 **Access control**
 - Organisation roles from single sign-on groups.
-- Local network discovery, with one-time codes, for guests without an account (the Android TV
-  app included).
 
 **Quality and latency**
 - AV1 on recent GPUs.

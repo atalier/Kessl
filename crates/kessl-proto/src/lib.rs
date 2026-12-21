@@ -5,8 +5,10 @@
 //! * the control messages exchanged on the reliable control endpoint ([`msg`]),
 //! * the share link format ([`link`]),
 //! * codec identifiers and the small per-frame header carried in video payloads ([`media`]),
-//! * the kessl server's API ([`server`]) and rendezvous protocol ([`rendezvous`]).
+//! * the kessl server's API ([`server`]) and rendezvous protocol ([`rendezvous`]),
+//! * finding a host on the local network by its one-time code ([`lan`]).
 
+pub mod lan;
 pub mod link;
 pub mod media;
 pub mod msg;

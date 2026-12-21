@@ -40,13 +40,13 @@ import app.kessl.core.StreamInfo
 
 /**
  * One session, full screen. Started with a share link ([EXTRA_LINK], or a kessl:// link
- * opened from elsewhere) or a computer of the account ([EXTRA_TARGET]); leaving the screen
- * ends the session.
+ * opened from elsewhere), a computer of the account or a one-time code ([EXTRA_TARGET]); leaving
+ * the screen ends the session.
  */
 class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, TvInput.Listener {
     companion object {
         const val EXTRA_LINK = "link"
-        /** [app.kessl.core.Account.target] */
+        /** [app.kessl.core.Account.target], or a one-time code. */
         const val EXTRA_TARGET = "target"
         private const val TAG = "kessl"
 
@@ -56,6 +56,11 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, TvInput.List
 
         fun startComputer(context: Context, target: String) {
             context.startActivity(Intent(context, StreamActivity::class.java).putExtra(EXTRA_TARGET, target))
+        }
+
+        /** The computer on this network that gave this one-time code (never saved: it works once). */
+        fun startCode(context: Context, code: String) {
+            context.startActivity(Intent(context, StreamActivity::class.java).putExtra(EXTRA_TARGET, code))
         }
     }
 

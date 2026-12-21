@@ -29,5 +29,6 @@ fn main() -> anyhow::Result<()> {
             codes: Default::default(),
             confirm: None,
         },
+        args.iter().any(|a| a == "--code"),
     ))
 }

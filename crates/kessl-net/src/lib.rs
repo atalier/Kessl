@@ -7,11 +7,13 @@
 //! * [`control`] is a typed message channel over a kyproto data endpoint.
 //! * [`rendezvous`] connects computers of an account through a kessl server (NAT traversal,
 //!   relay).
+//! * [`lan`] makes one-time codes, and finds the host that made one on the local network.
 
 pub mod control;
 pub mod endpoint;
 pub mod files;
 pub mod identity;
+pub mod lan;
 pub mod rendezvous;
 
 pub use kymux_types;

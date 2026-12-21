@@ -35,9 +35,14 @@ pub extern "system" fn Java_app_kessl_core_Native_init(_env: JNIEnv, _class: JCl
     });
 }
 
-/// A share link (`kessl://…`), or a computer of the account the app is signed in to:
+/// A share link (`kessl://…`), a one-time code (`XXXX-XXXX-XX`: found on the local network), or
+/// a computer of the account the app is signed in to:
 /// `{"server": <the server's /api/v1/info answer>, "token": "<app token>", "computer": <id>}`.
 fn parse_target(s: &str) -> anyhow::Result<Target> {
+    // a one-time code: the computer on this network that gave it
+    if let Some(code) = kessl_net::lan::normalize_code(s) {
+        return Ok(Target::Code(code));
+    }
     if !s.starts_with('{') {
         return Ok(Target::Link(ShareLink::parse(s)?));
     }

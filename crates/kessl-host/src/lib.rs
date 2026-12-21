@@ -12,11 +12,12 @@ mod video;
 
 use anyhow::Result;
 use kessl_net::identity::HostIdentity;
-use kessl_net::rendezvous::{CodeBook, HostLink, OneTimeTokens, RelayBinds};
+use kessl_net::lan::CodeBook;
+use kessl_net::rendezvous::{HostLink, OneTimeTokens, RelayBinds};
 pub use kessl_net::rendezvous::{Confirm, GuestRequest};
 use kessl_proto::link::ShareLink;
 use kessl_proto::server::ServerInfo;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -42,8 +43,8 @@ pub struct HostConfig {
     /// Also share through a kessl server, with the account the app is signed in to: the
     /// account's other computers can connect.
     pub server: Option<ServerAccount>,
-    /// One-time codes for guests connecting straight to this host: the UI makes them, the host
-    /// accepts each once.
+    /// One-time codes for guests on the local network: the UI makes them; while one waits, the
+    /// host answers guests looking for it ([`kessl_net::lan`]), and accepts each code once.
     pub codes: Arc<CodeBook>,
     /// How the person at this computer's screen is asked before another account connects
     /// through the server (accounts that put it on its allow list). None: they cannot be
@@ -101,15 +102,32 @@ pub enum HostEvent {
 }
 
 /// Runs the host until Ctrl+C, printing who can connect (and the share link, if it accepts it).
-pub async fn run(cfg: HostConfig) -> Result<()> {
-    if cfg.server.is_none() && !cfg.allow_link {
-        tracing::warn!("nobody can connect: sign in to a Kessl server (kessl-cli login), or let people connect with a link (--share-link)");
+/// `one_time_code`: also print a one-time code, for a guest on the local network.
+pub async fn run(cfg: HostConfig, one_time_code: bool) -> Result<()> {
+    if cfg.server.is_none() && !cfg.allow_link && !one_time_code {
+        tracing::warn!(
+            "nobody can connect: sign in to a Kessl server (kessl-cli login), let people connect with a link \
+             (--share-link), or give a one-time code (--code)"
+        );
     }
+    let codes = cfg.codes.clone();
     let events = Arc::new(move |e: HostEvent| match e {
-        HostEvent::Ready(Some(link)) => println!(
-            "\nAnyone with this link can see and control this computer (on this network, or through an open \
-             port):\n\n    {link}\n"
-        ),
+        HostEvent::Ready(link) => {
+            if let Some(link) = link {
+                println!(
+                    "\nAnyone with this link can see and control this computer (on this network, or through an open \
+                     port):\n\n    {link}\n"
+                );
+            }
+            if one_time_code {
+                println!(
+                    "\nOne-time code, for one person on this network, within {} minutes:\n\n    {}\n\nThey type it in \
+                     Kessl (kessl-cli connect --code …) and can then see and control this computer.\n",
+                    kessl_net::lan::CODE_LIFETIME.as_secs() / 60,
+                    codes.create()
+                );
+            }
+        }
         HostEvent::Server(HostLink::Online { email, .. }) => {
             println!("Shared through the server: your computers signed in as {email} can connect, from anywhere.\n");
         }
@@ -151,6 +169,9 @@ pub async fn serve(
         tracing::warn!("the share link is accepted: anyone holding it can see and control this computer");
     }
     events(HostEvent::Ready(cfg.allow_link.then_some(link)));
+    // guests with a one-time code find this host on the local network, while one waits
+    let announce = kessl_net::lan::Announce { name: cfg.host_name.clone(), port, fingerprint: identity.fingerprint.clone() };
+    let lan = tokio::spawn(kessl_net::lan::serve(cfg.codes.clone(), announce, lan_ip(cfg.bind)));
 
     let displays = kessl_media::display::enumerate()?;
     log_displays(&displays);
@@ -253,8 +274,19 @@ pub async fn serve(
         task.abort();
     }
     display_watch.abort();
+    lan.abort();
     endpoint.close(0u32.into(), b"host shutdown");
     Ok(())
+}
+
+/// The IPv4 address guests with a code find the host at: the one it listens on (any for a
+/// host listening on every address).
+fn lan_ip(bind: SocketAddr) -> Ipv4Addr {
+    match bind.ip() {
+        IpAddr::V4(ip) => ip,
+        IpAddr::V6(ip) if ip.is_loopback() => Ipv4Addr::LOCALHOST,
+        IpAddr::V6(ip) => ip.to_ipv4_mapped().unwrap_or(Ipv4Addr::UNSPECIFIED),
+    }
 }
 
 /// Logs the displays, and why some cannot be streamed.

@@ -71,6 +71,7 @@ import app.kessl.core.Codecs
 import app.kessl.core.LoginPending
 import app.kessl.core.LoginPoll
 import app.kessl.core.Native
+import app.kessl.core.OneTimeCode
 import app.kessl.core.RemoteComputer
 import app.kessl.core.ServerApi
 import app.kessl.core.SignedOutException
@@ -92,13 +93,14 @@ class MainActivity : ComponentActivity() {
                     settings,
                     connect = { StreamActivity.start(this, it) },
                     connectComputer = { StreamActivity.startComputer(this, it) },
+                    connectCode = { StreamActivity.startCode(this, it) },
                 )
             }
         }
     }
 }
 
-private enum class Screen { Home, AddLink, SignIn }
+private enum class Screen { Home, AddLink, Code, SignIn }
 
 /** The account's computers, as last listed by the server. */
 private class AccountState(val account: Account) {
@@ -113,6 +115,7 @@ private fun Home(
     settings: Settings,
     connect: (String) -> Unit,
     connectComputer: (String) -> Unit,
+    connectCode: (String) -> Unit,
 ) {
     var screen by remember { mutableStateOf(Screen.Home) }
     var hosts by remember { mutableStateOf(store.list()) }
@@ -172,6 +175,7 @@ private fun Home(
                     hosts = store.list()
                 },
                 add = { screen = Screen.AddLink },
+                code = { screen = Screen.Code },
                 signIn = {
                     notice = null
                     screen = Screen.SignIn
@@ -192,6 +196,16 @@ private fun Home(
                         accounts.set(it)
                         signedIn = AccountState(it)
                         screen = Screen.Home
+                    },
+                    cancel = { screen = Screen.Home },
+                )
+            }
+            Screen.Code -> {
+                BackHandler { screen = Screen.Home }
+                CodeScreen(
+                    connect = {
+                        screen = Screen.Home
+                        connectCode(it)
                     },
                     cancel = { screen = Screen.Home },
                 )
@@ -228,6 +242,7 @@ private fun HomeScreen(
     connectComputer: (RemoteComputer) -> Unit,
     forget: (SavedHost) -> Unit,
     add: () -> Unit,
+    code: () -> Unit,
     signIn: () -> Unit,
     signOut: () -> Unit,
 ) {
@@ -302,6 +317,14 @@ private fun HomeScreen(
                 ) {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Text("+  Add a computer", style = MaterialTheme.typography.titleMedium)
+                    }
+                }
+            }
+            item {
+                Card(onClick = code, modifier = Modifier.size(260.dp, 146.dp)) {
+                    Column(Modifier.fillMaxSize().padding(18.dp), verticalArrangement = Arrangement.Center) {
+                        Text("Connect with a code", style = MaterialTheme.typography.titleMedium)
+                        Text("From a computer on this network", style = MaterialTheme.typography.bodySmall, color = Dim)
                     }
                 }
             }
@@ -411,6 +434,58 @@ private fun AddLinkScreen(connect: (String) -> Unit, cancel: () -> Unit) {
         )
         Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
             Button(onClick = { if (valid) connect(link) }, enabled = valid) { Text("Connect") }
+            OutlinedButton(onClick = cancel) { Text("Cancel") }
+        }
+        Box(Modifier.height(8.dp).width(1.dp))
+    }
+    LaunchedEffect(Unit) { focus(field) }
+}
+
+/** A one-time code, which a computer on this network shows: connects to that computer, once. */
+@Composable
+private fun CodeScreen(connect: (String) -> Unit, cancel: () -> Unit) {
+    val state = rememberTextFieldState()
+    val typed = state.text.toString()
+    val code = OneTimeCode.normalize(typed)
+    val field = remember { FocusRequester() }
+    Column(
+        Modifier.fillMaxSize().padding(horizontal = 58.dp, vertical = 40.dp),
+        verticalArrangement = Arrangement.spacedBy(20.dp),
+    ) {
+        Text("Connect with a code", style = MaterialTheme.typography.displaySmall, color = Color.White)
+        Text(
+            "On the computer, open Kessl, then Local network: click \"Get a code\" and type the code it " +
+                "shows here. The computer must be on the same network as this TV; a code works once, " +
+                "within 10 minutes.",
+            style = MaterialTheme.typography.bodyLarge,
+            color = Color(0xFFB0B6C0),
+        )
+        BasicTextField(
+            state = state,
+            lineLimits = TextFieldLineLimits.SingleLine,
+            textStyle = TextStyle(color = Color.White, fontSize = 28.sp, letterSpacing = 3.sp),
+            cursorBrush = SolidColor(Color.White),
+            keyboardOptions = KeyboardOptions(
+                keyboardType = KeyboardType.Ascii,
+                imeAction = ImeAction.Go,
+                autoCorrectEnabled = false,
+                capitalization = androidx.compose.ui.text.input.KeyboardCapitalization.Characters,
+            ),
+            onKeyboardAction = { code?.let(connect) },
+            modifier = Modifier
+                .width(420.dp)
+                .focusRequester(field)
+                .border(2.dp, Color(0xFF4F8CFF), RoundedCornerShape(8.dp))
+                .padding(16.dp),
+            decorator = { inner ->
+                Box {
+                    if (typed.isEmpty()) Text("XXXX-XXXX-XX", color = Color(0xFF80868F), fontSize = 28.sp, letterSpacing = 3.sp)
+                    inner()
+                }
+            },
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+            Button(onClick = { code?.let(connect) }, enabled = code != null) { Text("Connect") }
             OutlinedButton(onClick = cancel) { Text("Cancel") }
         }
         Box(Modifier.height(8.dp).width(1.dp))
