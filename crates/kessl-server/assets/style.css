@@ -91,8 +91,7 @@ td.actions form { display: inline-block; margin: 0 0 0 14px; }
 form.row { display: flex; gap: 10px; max-width: 560px; }
 code { font: 13px ui-monospace, Consolas, monospace; }
 .download { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; }
-.download + p.hash { margin: 8px 0 18px; }
-.hash code { word-break: break-all; }
+.download + p { margin-top: 14px; }
 
 /* session charts (inline SVG) */
 .chart { margin-bottom: 16px; }

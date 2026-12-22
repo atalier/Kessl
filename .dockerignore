@@ -3,4 +3,3 @@ target
 .git
 **/*.bmp
 deploy/.env
-deploy/downloads

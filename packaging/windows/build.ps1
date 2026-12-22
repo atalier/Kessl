@@ -48,7 +48,8 @@ if (-not (Test-Path $vigemBus) -or (Get-FileHash $vigemBus -Algorithm SHA256).Ha
         throw 'the ViGEmBus setup is not the expected one'
     }
 }
-wix build (Join-Path $PSScriptRoot 'kessl.wxs') -arch x64 `
+# no .wixpdb (the installer's debug information): the release publishes what is next to the MSI
+wix build (Join-Path $PSScriptRoot 'kessl.wxs') -arch x64 -pdbtype none `
     -ext WixToolset.UI.wixext -ext WixToolset.Firewall.wixext `
     -d "Version=$msiVersion" -d "Bin=$(Resolve-Path (Join-Path $root $Bin))" -d "Assets=$(Join-Path $root 'assets')" `
     -d "License=$(Join-Path $root 'LICENSE')" -d "Notices=$(Resolve-Path $Notices)" -d "ViGEmBus=$vigemBus" `

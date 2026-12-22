@@ -134,8 +134,8 @@ docker compose up -d --build
 ```
 
 It comes with a web administration (users, computers, connection and session statistics),
-single sign-on through any OpenID Connect provider, and offers the app for download to its
-users. In the app, type your server's address instead of `relay.kessl.app` when signing in.
+single sign-on through any OpenID Connect provider, and links its users to the app.
+In the app, type your server's address instead of `relay.kessl.app` when signing in.
 See **[deploy/README.md](deploy/README.md)** for ports, configuration, TLS and security.
 
 ### Networking

@@ -59,10 +59,6 @@ services:
       options:
         max-size: "10m"
         max-file: "5"
-    # The app the home page offers: a release image holds it. Built from the sources, the
-    # image has none: put kessl-<version>-windows-x64.zip in ./downloads and uncomment.
-    #volumes:
-    #  - ./downloads:/usr/local/share/kessl/downloads:ro
     ports:
       - "${KESSL_HTTP_PORT:-8080}:8080/tcp"
       # rendezvous and relay: the ports inside and outside must match (apps are told them)

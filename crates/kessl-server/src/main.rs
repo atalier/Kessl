@@ -35,7 +35,6 @@ pub struct AppState {
     pub oidc: Option<Arc<oidc::Oidc>>,
     pub rdv: Arc<rendezvous::Hub>,
     /// Files offered on the home page (the app), read at startup.
-    pub downloads: Arc<[downloads::Download]>,
     /// When `KESSL_SMTP_URL` is set.
     pub mailer: Option<Arc<mail::Mailer>>,
     pub mail_throttle: Arc<register::MailThrottle>,
@@ -143,13 +142,6 @@ async fn main() -> Result<()> {
             None => "off".into(),
         }
     );
-    let downloads = {
-        let (dir, explicit) = match &cfg.downloads_dir {
-            Some(dir) => (dir.clone(), true),
-            None => (downloads::DEFAULT_DIR.into(), false),
-        };
-        tokio::task::spawn_blocking(move || downloads::load(&dir, explicit)).await??
-    };
     let records = Arc::new(privacy::Records::new(db.clone(), cfg.legal_records));
     let state = AppState {
         db,
@@ -157,7 +149,6 @@ async fn main() -> Result<()> {
         limiter: Arc::default(),
         oidc,
         rdv,
-        downloads: downloads.into(),
         mailer,
         mail_throttle: Arc::default(),
         records,

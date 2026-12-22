@@ -11,14 +11,12 @@ COPY . .
 ENV CARGO_PROFILE_RELEASE_DEBUG=false CARGO_PROFILE_RELEASE_STRIP=true
 # The commit the server shows (build.rs): there is no repository here (.dockerignore).
 ARG KESSL_COMMIT=
-# The Windows app cannot be built here: the downloads folder stays empty (mount one, see
-# deploy/README.md). The release workflow's "build" context holds the app there instead.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target \
     cargo build --release --locked -p kessl-server \
     && cp target/release/kessl-server /usr/local/bin/kessl-server \
-    && mkdir -p /usr/local/share/kessl/downloads /usr/local/share/doc/kessl \
+    && mkdir -p /usr/local/share/doc/kessl \
     && cp LICENSE /usr/local/share/doc/kessl/
 # (the release workflow's "build" context also has THIRD-PARTY-NOTICES.html there: cargo-about,
 # see about.toml)
@@ -26,8 +24,6 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM alpine:3
 RUN apk add --no-cache ca-certificates && adduser -D -H -u 10001 kessl
 COPY --from=build /usr/local/bin/kessl-server /usr/local/bin/kessl-server
-# offered for download on the home page
-COPY --from=build /usr/local/share/kessl/downloads/ /usr/local/share/kessl/downloads/
 # the license, and the third-party notices
 COPY --from=build /usr/local/share/doc/kessl/ /usr/local/share/doc/kessl/
 USER kessl

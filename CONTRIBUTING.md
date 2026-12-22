@@ -158,8 +158,8 @@ GitHub release by [`.github/workflows/release.yml`](.github/workflows/release.ym
 - `kessl-server-<version>-linux-x64.tar.gz`: the server as a static binary;
 - `kessl-tv-<version>.apk`: the Android TV app;
 - `latest.json`: the update manifest the apps read;
-- the server image `ghcr.io/atalier/kessl:<version>` and `:latest`, holding the app for its
-  download page.
+- the server image `ghcr.io/atalier/kessl:<version>` and `:latest`, whose home page links to
+  the installer of the same release.
 
 **Pre-releases** come from tags on `develop`. Tag a commit of `develop` with the next release's
 version and a label, then push the tag:

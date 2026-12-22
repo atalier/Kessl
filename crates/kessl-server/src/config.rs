@@ -24,8 +24,6 @@ pub struct Config {
     pub rendezvous_port: u16,
     /// Relay UDP ports (inclusive); None: no relaying.
     pub relay_ports: Option<(u16, u16)>,
-    /// Files offered for download (`KESSL_DOWNLOADS_DIR`); None: the default folder.
-    pub downloads_dir: Option<std::path::PathBuf>,
     /// The mail server, when `KESSL_SMTP_URL` is set.
     pub smtp: Option<SmtpConfig>,
     /// Self-registration, when `KESSL_REGISTRATION` is on.
@@ -226,7 +224,6 @@ impl Config {
             admin_email: var("KESSL_ADMIN_EMAIL").map(|e| e.to_lowercase()),
             admin_password: var("KESSL_ADMIN_PASSWORD"),
             oidc: OidcConfig::from_env()?,
-            downloads_dir: var("KESSL_DOWNLOADS_DIR").map(Into::into),
             smtp,
             registration,
             operator_name,
