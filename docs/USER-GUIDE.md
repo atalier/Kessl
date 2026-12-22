@@ -62,6 +62,25 @@ connect to them from anywhere, with no port to open on either side.
 You can sign a computer out from the server's web page at any time (a lost laptop, say), and
 an administrator can too.
 
+No account yet? If the server takes registrations, its sign-in page has **Create one**: give
+your email, a name and a password, then open the link the server mails you and confirm. Some
+servers then have an administrator approve each account: you get a mail once they answer.
+Accounts created this way may be limited, and **Account** on the server's web page shows how:
+
+- **Computers shared at a time**: a computer shared beyond that shows why, and is shared as soon
+  as another one stops.
+- **Relayed connections at a time** and **relayed bitrate**: when two computers find no direct
+  path, the server's relay carries the connection. Only those count, and the video stays under
+  the bitrate (the session shows it). Direct connections are not limited.
+
+The server's administrator can change them.
+
+**Account** is also where you change your name, download everything the server keeps about you
+(**Download my data**) and delete your account. The server's **Privacy** page, linked at the
+bottom of each page, says what it keeps and for how long. An account you created yourself and do
+not use for two years (no sign-in, no computer connected) is deleted, after a mail 30 days
+before.
+
 ### Letting someone else connect
 
 On the server's web page, open one of your computers and add the email of the person's account
@@ -285,7 +304,8 @@ With reports on:
   and lost. Nothing you see or type is ever sent.
 
 With reports off, the server only sees what it needs to connect your computers (their
-addresses, which computer is opened, relay use). After a crash, a crash dump stays on the
+addresses, which computer is opened, relay use). A server open to the public may also have to
+keep, by law, when and from which address you used it: its **Privacy** page says so. After a crash, a crash dump stays on the
 computer (`%LOCALAPPDATA%\kessl\crashes`, the last 5): you can send it by hand.
 
 ## Troubleshooting
@@ -299,6 +319,14 @@ computer (`%LOCALAPPDATA%\kessl\crashes`, the last 5): you can send it by hand.
 - **Cannot connect with a link.** The host must accept its share link (**Accept the share
   link**). Across the internet, sign in to the same server on both computers instead (then
   nothing needs forwarding), or forward UDP 9420 to the host.
+- **"This account shares 1 computer at a time".** The server limits your account: stop sharing
+  on the other computer (it is named), or ask the server's administrator for more. A computer
+  that went away without stopping counts for about a minute more.
+- **"This account is banned".** The server's administrator banned the account, for the reason
+  shown: the account and its computers are disconnected. Ask them if you think it is a mistake.
+- **"Your account has 1 relayed connection at a time".** These two computers found no direct
+  path, and your account's relayed connection is in use: end the other session (it stops
+  counting 3 seconds after), or ask the server's administrator.
 - **Windows Firewall.** Windows asks to allow Kessl the first time it shares; the installer and
   the service add the rule themselves.
 - **Gamepads do nothing on the host.** Install ViGEmBus on the host.

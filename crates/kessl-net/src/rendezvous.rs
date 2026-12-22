@@ -30,6 +30,22 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+/// The server did not share this computer (its account shares as many as it may already): it
+/// may later, when another one stops.
+#[derive(Debug)]
+pub struct NotShared(pub String);
+
+impl std::fmt::Display for NotShared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotShared {}
+
+/// How often a computer the server did not share asks again.
+const NOT_SHARED_RETRY: Duration = Duration::from_secs(30);
+
 fn rendezvous_transport() -> TransportConfig {
     let mut t = TransportConfig::default();
     // keeps the NAT mapping of the socket open, and the server knows we are there
@@ -235,6 +251,14 @@ struct Binding {
     binder: AbortOnDrop,
     claimed: Arc<AtomicBool>,
     since: Instant,
+    max_kbps: Option<u32>,
+}
+
+/// A guest that came through the relay: keep the binding while it is connected.
+pub struct RelayClaim {
+    pub binder: AbortOnDrop,
+    /// The relay drops traffic over this bitrate (the accounts' limit), kbit/s.
+    pub max_kbps: Option<u32>,
 }
 
 /// The host's relay bindings, until a guest arrives through them ([`RelayBinds::claim`]).
@@ -246,20 +270,20 @@ fn canonical(addr: SocketAddr) -> SocketAddr {
 }
 
 impl RelayBinds {
-    fn add(&self, relay: SocketAddr, binder: AbortOnDrop, claimed: Arc<AtomicBool>) {
+    fn add(&self, relay: SocketAddr, binder: AbortOnDrop, claimed: Arc<AtomicBool>, max_kbps: Option<u32>) {
         let mut binds = self.0.lock().unwrap();
         binds.retain(|b| b.since.elapsed() < Duration::from_secs(60)); // never claimed
-        binds.push(Binding { relay: canonical(relay), binder, claimed, since: Instant::now() });
+        binds.push(Binding { relay: canonical(relay), binder, claimed, since: Instant::now(), max_kbps });
     }
 
     /// A guest connected from `remote`: if that is a relay port, keeps binding to it while the
-    /// returned guard lives (drop it when the guest leaves).
-    pub fn claim(&self, remote: SocketAddr) -> Option<AbortOnDrop> {
+    /// returned claim lives (drop it when the guest leaves).
+    pub fn claim(&self, remote: SocketAddr) -> Option<RelayClaim> {
         let mut binds = self.0.lock().unwrap();
         let i = binds.iter().position(|b| b.relay == canonical(remote))?;
         let binding = binds.remove(i);
         binding.claimed.store(true, Ordering::Relaxed);
-        Some(binding.binder)
+        Some(RelayClaim { binder: binding.binder, max_kbps: binding.max_kbps })
     }
 }
 
@@ -270,6 +294,9 @@ pub enum HostLink {
     Online { email: String, public: SocketAddr },
     /// Not reachable through the server (retrying, unless signed out).
     Offline { reason: String, retrying: bool },
+    /// The server does not share this computer: `reason`, such as the account's limit of
+    /// computers shared at a time (asking again every 30 s).
+    NotShared { reason: String },
     /// A guest is on its way: `guest`, its computer's name; `account`, when it is not this
     /// computer's own account (the person at the screen accepted it).
     Incoming { guest: String, account: Option<UserInfo> },
@@ -350,6 +377,13 @@ pub async fn host_loop(endpoint: Endpoint, raw: RawSender, reg: HostRegistration
             events(HostLink::Offline { reason: refused.to_string(), retrying: false });
             return;
         }
+        if let Some(not_shared) = err.downcast_ref::<NotShared>() {
+            tracing::warn!("the server does not share this computer: {not_shared} (asking again in {} s)", NOT_SHARED_RETRY.as_secs());
+            events(HostLink::NotShared { reason: not_shared.to_string() });
+            backoff = Duration::from_secs(1);
+            tokio::time::sleep(NOT_SHARED_RETRY).await;
+            continue;
+        }
         if started.elapsed() > Duration::from_secs(60) {
             backoff = Duration::from_secs(1);
         }
@@ -368,6 +402,14 @@ async fn host_session(endpoint: &Endpoint, raw: &RawSender, reg: &HostRegistrati
         let local = local_candidates(endpoint.local_addr()?.port());
         let host = AppMsg::Host { fingerprint: fingerprint.clone(), local, share: None, confirm: confirm.is_some() };
         rdv.send(&host).await?;
+        // the server answers Welcome (every version), or why it does not share this computer
+        match tokio::time::timeout(Duration::from_secs(10), rdv.recv()).await {
+            Ok(Some(ServerMsg::Welcome { .. })) => {}
+            Ok(Some(ServerMsg::Error { message })) => return Err(NotShared(message).into()),
+            Ok(Some(other)) => bail!("unexpected answer from the server: {other:?}"),
+            Ok(None) => bail!("connection to the server lost"),
+            Err(_) => bail!("the server does not answer"),
+        }
         tracing::info!("shared through {} as {} (public address {})", server.rendezvous_host, rdv.user.email, rdv.public);
         events(HostLink::Online { email: rdv.user.email.clone(), public: rdv.public });
         // guests of other accounts being asked about (dropping a task stops asking)
@@ -424,11 +466,14 @@ async fn host_session(endpoint: &Endpoint, raw: &RawSender, reg: &HostRegistrati
                     events(HostLink::Incoming { guest, account: None });
                     tokio::spawn(punch(raw.clone(), candidates));
                 }
-                ServerMsg::Relay { session, port, bind } => {
-                    tracing::info!("session {session} relayed by the server (port {port})");
+                ServerMsg::Relay { session, port, bind, max_kbps } => {
+                    match max_kbps {
+                        Some(kbps) => tracing::info!("session {session} relayed by the server (port {port}, up to {kbps} kbit/s)"),
+                        None => tracing::info!("session {session} relayed by the server (port {port})"),
+                    }
                     let relay = SocketAddr::new(addr.ip(), port);
                     let claimed = Arc::new(AtomicBool::new(false));
-                    relays.add(relay, spawn_binder(raw.clone(), relay, bind, claimed.clone()), claimed);
+                    relays.add(relay, spawn_binder(raw.clone(), relay, bind, claimed.clone()), claimed, max_kbps);
                 }
                 ServerMsg::Error { message } => tracing::warn!("server: {message}"),
                 ServerMsg::Welcome { .. } | ServerMsg::Route { .. } => {}

@@ -131,6 +131,9 @@ pub async fn run(cfg: HostConfig, one_time_code: bool) -> Result<()> {
         HostEvent::Server(HostLink::Online { email, .. }) => {
             println!("Shared through the server: your computers signed in as {email} can connect, from anywhere.\n");
         }
+        HostEvent::Server(HostLink::NotShared { reason }) => {
+            println!("Not shared through the server: {reason}\nAsking again every 30 seconds.\n");
+        }
         _ => {}
     });
     serve(cfg, events, async {
@@ -253,15 +256,17 @@ pub async fn serve(
                     match kessl_net::endpoint::accept_guest(incoming, authorize).await {
                         Ok((conn, remote, quic)) => {
                             // through the relay: keep binding to it until the guest leaves
-                            let _relay_binder = relays.claim(remote);
+                            let relay = relays.claim(remote);
+                            let relay_kbps = relay.as_ref().and_then(|r| r.max_kbps);
                             tracing::info!("guest {remote} authenticated");
                             events(HostEvent::GuestConnected(remote.to_string()));
-                            if let Err(e) = session::run_guest(ctx, conn, quic, remote).await {
+                            if let Err(e) = session::run_guest(ctx, conn, quic, remote, relay_kbps).await {
                                 tracing::warn!("guest {remote} session ended with error: {e:#}");
                             } else {
                                 tracing::info!("guest {remote} disconnected");
                             }
                             events(HostEvent::GuestLeft(remote.to_string()));
+                            drop(relay);
                         }
                         Err(e) => tracing::warn!("{e:#}"),
                     }

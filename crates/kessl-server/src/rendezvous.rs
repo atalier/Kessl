@@ -7,9 +7,12 @@
 //! A computer's owner is routed at once. Another account on the computer's allow list waits
 //! (a [`Pending`] session) until the person at the host's screen answers, and is only sent to
 //! hosts that ask (older ones would let it in unasked).
+//!
+//! Accounts may be limited (`db::Limits`): computers shared at the same time are counted here,
+//! relayed connections and their bitrate by the relay.
 
 use crate::connections::{Journal, Side};
-use crate::relay::Relay;
+use crate::relay::{self, Relay};
 use crate::{AppState, api, auth, db};
 use anyhow::{Context, Result, bail};
 use quinn::crypto::rustls::QuicServerConfig;
@@ -38,6 +41,8 @@ enum Push {
 struct Host {
     conn_id: u64,
     user_id: i64,
+    /// Its owner's, for the relay.
+    limits: db::Limits,
     name: String,
     version: Option<String>,
     public: SocketAddr,
@@ -65,6 +70,8 @@ struct Pending {
 /// Sharing hosts, by computer id.
 pub struct Hub {
     hosts: Mutex<HashMap<i64, Host>>,
+    /// Every app connected, sharing or not, by connection id: (user, connection).
+    apps: Mutex<HashMap<u64, (i64, quinn::Connection)>>,
     /// Sessions waiting for their host's answer.
     pending: Mutex<HashMap<u64, Pending>>,
     next_id: AtomicU64,
@@ -82,7 +89,7 @@ impl Hub {
         self.relay.is_some()
     }
 
-    /// Disconnects a computer (signed out) or every computer of a user (disabled, deleted).
+    /// Disconnects a computer (signed out) or every app of a user (disabled, banned, deleted).
     pub fn kick(&self, computer_id: Option<i64>, user_id: Option<i64>) {
         self.hosts.lock().unwrap().retain(|id, host| {
             let kick = Some(*id) == computer_id || Some(host.user_id) == user_id;
@@ -91,6 +98,29 @@ impl Hub {
             }
             !kick
         });
+        if user_id.is_some() {
+            for (user, conn) in self.apps.lock().unwrap().values() {
+                if Some(*user) == user_id {
+                    conn.close(1u32.into(), b"signed out");
+                }
+            }
+        }
+    }
+
+    /// Accounts with an app connected now.
+    pub fn online_users(&self) -> Vec<i64> {
+        let mut users: Vec<i64> = self.apps.lock().unwrap().values().map(|(user, _)| *user).collect();
+        users.sort_unstable();
+        users.dedup();
+        users
+    }
+
+    /// An administrator changed an account's limits: its computers shared now use them for the
+    /// relay (computers shared beyond the new limit stay until they reconnect).
+    pub fn update_limits(&self, user_id: i64, limits: db::Limits) {
+        for host in self.hosts.lock().unwrap().values_mut().filter(|h| h.user_id == user_id) {
+            host.limits = limits;
+        }
     }
 
     fn next_id(&self) -> u64 {
@@ -179,7 +209,10 @@ pub async fn bind(
     transport.max_concurrent_uni_streams(0u32.into());
     config.transport_config(Arc::new(transport));
     let endpoint = quinn::Endpoint::server(config, bind).with_context(|| format!("cannot bind UDP {bind}"))?;
-    let hub = Arc::new(Hub { hosts: Mutex::default(), pending: Mutex::default(), next_id: AtomicU64::new(1), relay, journal, fingerprint });
+    let hub = Arc::new(Hub {
+        hosts: Mutex::default(),
+        apps: Mutex::default(),
+        pending: Mutex::default(), next_id: AtomicU64::new(1), relay, journal, fingerprint });
     Ok((hub, endpoint))
 }
 
@@ -249,13 +282,26 @@ async fn handle(st: AppState, conn: quinn::Connection) -> Result<()> {
     };
     let version = app_version(version);
     let Some(app) = api::authenticate(&st, &token).await? else {
-        let msg = ServerMsg::Error { message: "This app is signed out of the server: sign in again.".into() };
+        let message = match db::ban_of_token(&st.db, &auth::token_hash(&token)).await? {
+            Some(reason) => format!("This account is banned from the server: {reason}"),
+            None => "This app is signed out of the server: sign in again.".into(),
+        };
+        let msg = ServerMsg::Error { message };
         send.write_all(&rdv::encode(&msg)).await?;
         send.finish()?;
         let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
         return Ok(());
     };
     db::touch_computer(&st.db, app.computer.id).await?;
+    st.records.add(db::ConnectionRecord {
+        user_id: app.user.id,
+        event: "app",
+        address: public.to_string(),
+        device: Some(app.computer.name.clone()),
+        peer_user_id: None,
+        peer_device: None,
+        at: None,
+    });
     let user = UserInfo { email: app.user.email.clone(), name: app.user.name.clone() };
     send.write_all(&rdv::encode(&ServerMsg::Welcome { computer_id: app.computer.id, user, public })).await?;
 
@@ -270,8 +316,9 @@ async fn handle(st: AppState, conn: quinn::Connection) -> Result<()> {
     });
     let hub = st.rdv.clone();
     let conn_id = hub.next_id();
+    hub.apps.lock().unwrap().insert(conn_id, (app.user.id, conn.clone()));
     let (tx, mut pushed) = mpsc::unbounded_channel::<Push>();
-    let mut hosting = false;
+    let mut hosting = Hosting::No;
     // sessions this app opened, to the host computer
     let mut sessions: HashMap<u64, i64> = HashMap::new();
     let peer = Peer { app: &app, version, conn: &conn, conn_id, public };
@@ -295,13 +342,20 @@ async fn handle(st: AppState, conn: quinn::Connection) -> Result<()> {
             if let Some(reply) = reply {
                 send.write_all(&rdv::encode(&reply)).await?;
             }
+            if hosting == Hosting::Refused {
+                // told why: the app closes (older ones log it), or it is closed after a moment
+                send.finish()?;
+                let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+                break;
+            }
         }
         anyhow::Ok(())
     }
     .await;
+    hub.apps.lock().unwrap().remove(&conn_id);
     // as a guest: gave up waiting for an answer
     hub.end_pending(|_, p| p.guest_conn == conn_id, |_| "The guest left before an answer.".into());
-    if hosting {
+    if hosting == Hosting::Yes {
         let removed = {
             let mut hosts = hub.hosts.lock().unwrap();
             let ours = hosts.get(&app.computer.id).is_some_and(|h| h.conn_id == conn_id);
@@ -313,6 +367,15 @@ async fn handle(st: AppState, conn: quinn::Connection) -> Result<()> {
         hub.end_pending(|_, p| p.host_conn == conn_id, |p| format!("{} is not shared anymore.", p.host.name));
     }
     result
+}
+
+/// Whether a rendezvous connection shares its computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hosting {
+    No,
+    Yes,
+    /// Refused (over the account's limit): the connection closes.
+    Refused,
 }
 
 /// The app at the other end of a rendezvous connection.
@@ -342,7 +405,7 @@ async fn handle_msg(
     hub: &Arc<Hub>,
     peer: &Peer<'_>,
     tx: &mpsc::UnboundedSender<Push>,
-    hosting: &mut bool,
+    hosting: &mut Hosting,
     sessions: &mut HashMap<u64, i64>,
     msg: AppMsg,
 ) -> Option<ServerMsg> {
@@ -354,9 +417,11 @@ async fn handle_msg(
         AppMsg::Codes { .. } => None,
         // `share`, from older hosts: guests without an account are not routed any more
         AppMsg::Host { fingerprint, local, share: _, confirm } => {
+            let limits = app.user.limits();
             let host = Host {
                 conn_id,
                 user_id: app.user.id,
+                limits,
                 name: app.computer.name.clone(),
                 version: peer.version.clone(),
                 public,
@@ -366,11 +431,28 @@ async fn handle_msg(
                 tx: tx.clone(),
                 conn: conn.clone(),
             };
-            tracing::info!("{} ({}) shares from {public}", app.computer.name, app.user.email);
-            if let Some(old) = hub.hosts.lock().unwrap().insert(app.computer.id, host) {
-                old.conn.close(2u32.into(), b"replaced by a newer connection");
+            {
+                // counted and added under one lock: two computers cannot both take the last place
+                let mut hosts = hub.hosts.lock().unwrap();
+                if let Some(max) = limits.computers {
+                    let others: Vec<&str> = hosts
+                        .iter()
+                        .filter(|(id, h)| h.user_id == app.user.id && **id != app.computer.id)
+                        .map(|(_, h)| h.name.as_str())
+                        .collect();
+                    if others.len() >= max.max(0) as usize {
+                        let message = too_many_computers(max, &others);
+                        tracing::info!("{} ({}) not shared: {message}", app.computer.name, app.user.email);
+                        *hosting = Hosting::Refused;
+                        return Some(ServerMsg::Error { message });
+                    }
+                }
+                tracing::info!("{} ({}) shares from {public}", app.computer.name, app.user.email);
+                if let Some(old) = hosts.insert(app.computer.id, host) {
+                    old.conn.close(2u32.into(), b"replaced by a newer connection");
+                }
             }
-            *hosting = true;
+            *hosting = Hosting::Yes;
             Some(ServerMsg::Welcome {
                 computer_id: app.computer.id,
                 user: UserInfo { email: app.user.email.clone(), name: app.user.name.clone() },
@@ -378,7 +460,7 @@ async fn handle_msg(
             })
         }
         AppMsg::Answer { session, accept } => {
-            if *hosting {
+            if *hosting == Hosting::Yes {
                 hub.answer(session, conn_id, accept);
             }
             None
@@ -403,6 +485,15 @@ async fn handle_msg(
                 hub.journal.refused(app.user.id, guest, not_shared);
                 return error(not_shared);
             };
+            st.records.add(db::ConnectionRecord {
+                user_id: app.user.id,
+                event: "connection",
+                address: public.to_string(),
+                device: Some(app.computer.name.clone()),
+                peer_user_id: Some(host.user_id),
+                peer_device: Some(host.name.clone()),
+                at: None,
+            });
             let ask = access == db::Access::Allowed;
             if ask && !host.confirm {
                 let message = format!(
@@ -486,18 +577,29 @@ async fn handle_msg(
             let Some(relay) = &hub.relay else { return refuse("This server does not relay.") };
             let hosts = hub.hosts.lock().unwrap();
             let Some(host) = hosts.get(computer_id) else { return refuse("This computer is not shared anymore.") };
-            let alloc = match relay.allocate(session) {
-                Ok(Some(alloc)) => alloc,
-                Ok(None) => return refuse("Every relay port is in use: try again later."),
-                Err(e) => {
-                    tracing::error!("relay: {e}");
-                    return refuse("The relay failed.");
+            // charged to the guest's account and to the computer's owner
+            let mut accounts = vec![(app.user.id, app.user.limits())];
+            if host.user_id != app.user.id {
+                accounts.push((host.user_id, host.limits));
+            }
+            let alloc = match relay.allocate(session, &accounts) {
+                Ok(alloc) => alloc,
+                Err(relay::Refused::Full) => return refuse("Every relay port is in use: try again later."),
+                Err(relay::Refused::Limit { account, max }) => {
+                    let message = too_many_relayed(max, account == app.user.id, &host.name);
+                    tracing::info!("session {session} not relayed ({}): {message}", app.user.email);
+                    return refuse(&message);
                 }
             };
-            let _ = host.tx.send(Push::Msg(ServerMsg::Relay { session, port: alloc.port, bind: alloc.host_token }));
-            tracing::info!("session {session} relayed on port {}", alloc.port);
+            let max_kbps = alloc.max_kbps;
+            let to_host = ServerMsg::Relay { session, port: alloc.port, bind: alloc.host_token, max_kbps };
+            let _ = host.tx.send(Push::Msg(to_host));
+            match max_kbps {
+                Some(kbps) => tracing::info!("session {session} relayed on port {} (up to {kbps} kbit/s)", alloc.port),
+                None => tracing::info!("session {session} relayed on port {}", alloc.port),
+            }
             hub.journal.relay_requested(session, Ok(alloc.port));
-            Some(ServerMsg::Relay { session, port: alloc.port, bind: alloc.guest_token })
+            Some(ServerMsg::Relay { session, port: alloc.port, bind: alloc.guest_token, max_kbps })
         }
         AppMsg::Outcome { session, outcome, ms, remote, error } => {
             // once, for a session of this guest
@@ -511,6 +613,46 @@ async fn handle_msg(
             }
             None
         }
+    }
+}
+
+fn plural(n: i32, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// Why a computer is not shared: its account shares `max` computers at a time, `others` already.
+fn too_many_computers(max: i32, others: &[&str]) -> String {
+    if max <= 0 {
+        return "This account cannot share computers on this server: ask the server's administrator.".into();
+    }
+    let shared = match others {
+        [one] => format!("{one} is shared already"),
+        _ => format!("{} are shared already", others.join(", ")),
+    };
+    format!(
+        "This account shares {} at a time on this server, and {shared}. Stop sharing there, or ask the \
+         server's administrator for more.",
+        plural(max, "computer", "computers")
+    )
+}
+
+/// Why a session is not relayed: an account has `max` relayed connections already (`own`: the
+/// guest's; otherwise the owner of `host`).
+fn too_many_relayed(max: i32, own: bool, host: &str) -> String {
+    let what = plural(max, "relayed connection", "relayed connections");
+    match (own, max) {
+        (true, ..=0) => "No direct path to the computer, and your account cannot use this server's relay: ask \
+                         the server's administrator."
+            .into(),
+        (true, _) => format!(
+            "No direct path to the computer, and your account has {what} at a time on this server, in use \
+             already. End the other one, or ask the server's administrator for more."
+        ),
+        (false, ..=0) => format!("No direct path to {host}, and its account cannot use this server's relay."),
+        (false, _) => format!(
+            "No direct path to {host}, and its account has {what} at a time on this server, in use already: \
+             try again later."
+        ),
     }
 }
 

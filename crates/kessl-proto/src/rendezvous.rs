@@ -135,7 +135,14 @@ pub enum ServerMsg {
     /// To a guest: where its host is.
     Route { session: u64, token: String, fingerprint: String, host_name: String, candidates: Vec<SocketAddr> },
     /// To both: the relay port of a session (on the rendezvous address) and the token to bind with.
-    Relay { session: u64, port: u16, bind: String },
+    /// `max_kbps`: the relay drops traffic over this bitrate, each way (the accounts' limit).
+    Relay {
+        session: u64,
+        port: u16,
+        bind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_kbps: Option<u32>,
+    },
 }
 
 /// Raw UDP packets sent outside QUIC, from the QUIC socket. They start with a zero byte: the
@@ -225,6 +232,17 @@ mod tests {
         assert_eq!(serde_json::from_slice::<ServerMsg>(&encode(&other)[4..]).unwrap(), other);
         let answer = AppMsg::Answer { session: 2, accept: true };
         assert_eq!(serde_json::from_slice::<AppMsg>(&encode(&answer)[4..]).unwrap(), answer);
+    }
+
+    #[test]
+    fn relay_cap() {
+        // older servers send no cap; older apps ignore it
+        let old: ServerMsg = serde_json::from_str(r#"{"type":"relay","session":3,"port":9422,"bind":"b"}"#).unwrap();
+        assert_eq!(old, ServerMsg::Relay { session: 3, port: 9422, bind: "b".into(), max_kbps: None });
+        let capped = ServerMsg::Relay { session: 3, port: 9422, bind: "b".into(), max_kbps: Some(10_000) };
+        let json = std::str::from_utf8(&encode(&capped)[4..]).unwrap().to_string();
+        assert_eq!(json, r#"{"type":"relay","session":3,"port":9422,"bind":"b","max_kbps":10000}"#);
+        assert_eq!(serde_json::from_str::<ServerMsg>(&json).unwrap(), capped);
     }
 
     #[test]
