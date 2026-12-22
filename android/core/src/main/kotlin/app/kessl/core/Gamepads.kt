@@ -37,6 +37,8 @@ class Gamepads(context: Context, private val session: () -> Session?, private va
     private val input = context.getSystemService(InputManager::class.java)
     private val pads = mutableMapOf<Int, Pad>() // by device id
     private var active = false
+    /** Devices already logged as not being gamepads. */
+    private val passedOver = mutableSetOf<Int>()
 
     companion object {
         const val MAX_PADS = 4
@@ -91,8 +93,16 @@ class Gamepads(context: Context, private val session: () -> Session?, private va
 
     override fun onInputDeviceAdded(deviceId: Int) {
         if (!active || deviceId in pads) return
-        val device = InputDevice.getDevice(deviceId)
-        if (!isGamepad(device) || device == null) return
+        val device = InputDevice.getDevice(deviceId) ?: return
+        if (!isGamepad(device)) {
+            // for "my gamepad does nothing": what this device says it is
+            if (!device.isVirtual && deviceId !in passedOver) {
+                passedOver += deviceId
+                val axes = device.motionRanges.joinToString { MotionEvent.axisToString(it.axis) }
+                android.util.Log.i("kessl", "not a gamepad: ${device.name} (sources ${"%08x".format(device.sources)}, axes $axes)")
+            }
+            return
+        }
         val id = (0 until MAX_PADS).firstOrNull { free -> pads.values.none { it.id == free } } ?: return
         val pad = Pad(id, deviceId).apply {
             analogTriggers = device.getMotionRange(MotionEvent.AXIS_LTRIGGER) != null ||

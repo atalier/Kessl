@@ -143,7 +143,7 @@ See **[deploy/README.md](deploy/README.md)** for ports, configuration, TLS and s
 | Port | Where | For |
 |---|---|---|
 | UDP 9420 | host | direct connections with a share link or a one-time code (forward it only to use a link across the internet) |
-| UDP 9419 | host | finding the computer that gave a one-time code, on the local network, only while a code is waiting |
+| UDP 9419 | host | finding computers on the local network, only while a one-time code is waiting or the computer is [shown on the network](docs/USER-GUIDE.md#computers-on-this-network) |
 | TCP 8080 | server | web administration and app API, behind a TLS reverse proxy |
 | UDP 9421 | server | rendezvous |
 | UDP 9422–9471 | server | relay, one port per relayed session |

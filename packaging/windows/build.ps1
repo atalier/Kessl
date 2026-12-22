@@ -38,10 +38,20 @@ if (-not $Notices) {
     try { cargo about generate --locked --fail -o $Notices about.hbs } finally { Pop-Location }
     if ($LASTEXITCODE) { throw 'cargo about failed (cargo install cargo-about --locked --features cli)' }
 }
+# the gamepad driver's official setup (its last release: the project ended), checked, as is
+$vigemBus = Join-Path $root 'target/ViGEmBus_1.22.0_x64_x86_arm64.exe'
+$vigemBusHash = '89220A7865076B342892F98865F3499FB7C4CFD673159E89D352C360FD014C6A'
+if (-not (Test-Path $vigemBus) -or (Get-FileHash $vigemBus -Algorithm SHA256).Hash -ne $vigemBusHash) {
+    Invoke-WebRequest 'https://github.com/nefarius/ViGEmBus/releases/download/v1.22.0/ViGEmBus_1.22.0_x64_x86_arm64.exe' -OutFile $vigemBus
+    if ((Get-FileHash $vigemBus -Algorithm SHA256).Hash -ne $vigemBusHash) {
+        Remove-Item $vigemBus
+        throw 'the ViGEmBus setup is not the expected one'
+    }
+}
 wix build (Join-Path $PSScriptRoot 'kessl.wxs') -arch x64 `
     -ext WixToolset.UI.wixext -ext WixToolset.Firewall.wixext `
     -d "Version=$msiVersion" -d "Bin=$(Resolve-Path (Join-Path $root $Bin))" -d "Assets=$(Join-Path $root 'assets')" `
-    -d "License=$(Join-Path $root 'LICENSE')" -d "Notices=$(Resolve-Path $Notices)" `
+    -d "License=$(Join-Path $root 'LICENSE')" -d "Notices=$(Resolve-Path $Notices)" -d "ViGEmBus=$vigemBus" `
     -o $Out
 if ($LASTEXITCODE) { throw 'wix build failed' }
 Get-Item $Out | Select-Object FullName, Length

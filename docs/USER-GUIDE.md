@@ -127,12 +127,25 @@ and control the computer**.
   same subnet). The case and the dashes do not matter.
 - **Cancel** revokes it. A session it let in goes on until it ends.
 - The computer answers on the network (UDP 9419) only while a code is waiting, so nobody can
-  find it otherwise. If it was not hosting, Kessl hosts just for the code, and stops once the
+  find it otherwise, unless you [show it](#computers-on-this-network). If it was not hosting, Kessl hosts just for the code, and stops once the
   code is used or expired and the guest has left.
 - With the Kessl service installed, the code comes from the service, so the guest can reach the
   sign-in screen too. Only the user at the computer's screen gets one (`kessl-cli service code`
   from that session).
 - Nothing is saved on the guest's side: to connect again, they need a new code.
+
+### Computers on this network
+
+The **Local network** tab (and the home screen of the Android TV app) lists the computers that
+show themselves on your network. A computer does so only if its user turns on **Show this
+computer on the network**, at the bottom of the same tab (or runs `kessl-cli host --visible`), or
+while it has a one-time code waiting. Off by default.
+
+- The others see its name and its address, nothing else. They cannot connect with that alone:
+  **Connect** asks for the computer's [one-time code](#one-time-code).
+- Kessl hosts while the computer is shown, so Kessl has to be running. With the Kessl service
+  installed, the service does it.
+- Only the same subnet sees it, over IPv4.
 
 ### Share link
 
@@ -191,6 +204,7 @@ anywhere) opens the menu:
 | Immersive mode (see below) | Ctrl+Shift+I |
 | Metrics: fps, bitrate, latency (encode + network + decode) and graphs | |
 | Hide this button (the shortcut still opens the menu) | Ctrl+Shift+M |
+| Sound: mute the host here, or play it again | |
 | Record this window / Stop recording | |
 | Send files… / Get files from the host… | |
 | Control: who has the keyboard and mouse (with several guests) | |
@@ -203,10 +217,12 @@ one ends the session.
 
 **Several monitors.** The host follows its monitors while it shares: one plugged in later
 appears in **Displays**, one unplugged waits in its window until it comes back, and a new
-resolution or arrangement is picked up without reconnecting.
+resolution or arrangement is picked up without reconnecting. On your side, each window opens on
+a monitor of its own while there are enough; in fullscreen, a window beyond that stays a window.
 
 **Sound.** The host sends what it plays (its default output device). A guest connected to its
-own computer does not play the sound again, to avoid an echo.
+own computer does not play the sound again, to avoid an echo. **Sound** in the menu mutes it on
+your side only.
 
 ## Keyboard, mouse and gamepads
 
@@ -220,9 +236,11 @@ pointer (most games), Kessl locks the mouse in the window and sends raw movement
   unless **immersive mode** (Ctrl+Shift+I) is on. Alt+F4 always goes to the host.
 - **Clipboard**: text and formatted text are shared both ways, transferred when you paste.
 - **Gamepads**: Xbox controllers and compatibles become virtual controllers on the host, with
-  vibration. The host needs the free **ViGEmBus** driver
-  ([download](https://github.com/nefarius/ViGEmBus/releases)). Each guest gets its own
-  controllers (up to 4).
+  vibration. The host needs the free **ViGEmBus** driver: Kessl's installer offers it on its last
+  page, and so does the **Local network** tab while it is missing (**Install**). With the zip,
+  [download it](https://github.com/nefarius/ViGEmBus/releases). Each guest gets its own controllers
+  (up to 4). Uninstalling Kessl asks whether to remove the driver too: say no if other programs
+  (Sunshine, DS4Windows…) may use it.
 
 Without the [service](#the-kessl-service), Windows keeps a host's input out of UAC prompts and
 administrator windows, and ignores Ctrl+Alt+Del.
@@ -329,7 +347,11 @@ computer (`%LOCALAPPDATA%\kessl\crashes`, the last 5): you can send it by hand.
   counting 3 seconds after), or ask the server's administrator.
 - **Windows Firewall.** Windows asks to allow Kessl the first time it shares; the installer and
   the service add the rule themselves.
-- **Gamepads do nothing on the host.** Install ViGEmBus on the host.
+- **Gamepads do nothing on the host.** The host needs the ViGEmBus driver: on it, open the
+  **Local network** tab and click **Install**, then plug the gamepad again. The guest says "Gamepad
+  ignored" when the driver is missing.
+- **No sound.** Update Kessl on the host: before 0.3.0-canary.2, hosts sent sound that no guest
+  could play.
 - **Testing on one computer.** With host and guest on the same machine, connect with
   `kessl-cli connect --no-input`, or both sides fight over the mouse and the clipboard.
 - **Still stuck?** Open an issue on [GitHub](https://github.com/atalier/kessl/issues) with the

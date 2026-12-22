@@ -36,6 +36,8 @@ data class RemoteComputer(
     val lastSeen: Long?,
     val owner: String? = null,
     val coOwner: Boolean = false,
+    /** Someone is connected to it now. */
+    val inUse: Boolean = false,
 )
 
 /** A sign-in waiting for approval in a browser. */
@@ -188,6 +190,7 @@ object ServerApi {
                 lastSeen = if (c.isNull("last_seen")) null else c.getLong("last_seen"),
                 owner = c.optJSONObject("owner")?.optString("name")?.takeIf { it.isNotEmpty() },
                 coOwner = c.optBoolean("co_owner", false),
+                inUse = c.optInt("guests", 0) > 0,
             )
         }
         val order = compareBy<RemoteComputer>({ !it.online }, { it.name.lowercase() })

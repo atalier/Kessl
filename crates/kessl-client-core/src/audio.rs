@@ -39,6 +39,9 @@ struct RingState {
     /// Samples dropped (late) and missing (silence played), for statistics.
     dropped: u64,
     underruns: u64,
+    /// Samples received, and the loudest: a silent host and a broken stream sound the same.
+    received: u64,
+    peak: f32,
 }
 
 impl AudioRing {
@@ -48,6 +51,8 @@ impl AudioRing {
 
     pub fn push(&self, pcm: &[f32]) {
         let mut s = self.lock();
+        s.received += pcm.len() as u64;
+        s.peak = pcm.iter().fold(s.peak, |m, v| m.max(v.abs()));
         s.samples.extend(pcm);
         if s.samples.len() > samples(MAX_MS) {
             // back to the start level: a steady overflow would otherwise drop a bit every time
@@ -83,6 +88,12 @@ impl AudioRing {
 /// The platform's player: plays what the ring holds until the returned guard is dropped.
 pub trait AudioOutput: Send + Sync + 'static {
     fn start(&self, ring: Arc<AudioRing>) -> Result<Box<dyn Send>>;
+
+    /// The user muted the host's sound: silence is played in its place, and the stream goes on
+    /// (unmuting is immediate).
+    fn muted(&self) -> bool {
+        false
+    }
 }
 
 struct Decoder(*mut unsafe_libopus::OpusDecoder);
@@ -115,7 +126,7 @@ impl Drop for Decoder {
 }
 
 /// Receives, decodes and plays the host's sound until the stream ends.
-pub(crate) async fn recv_audio(endpoint: AudioClientEndpoint, output: Arc<dyn AudioOutput>) -> Result<()> {
+pub async fn recv_audio(endpoint: AudioClientEndpoint, output: Arc<dyn AudioOutput>) -> Result<()> {
     let mut recv = endpoint.ready().await?;
     let ring = Arc::new(AudioRing::default());
     let _player = output.start(ring.clone())?;
@@ -125,8 +136,10 @@ pub(crate) async fn recv_audio(endpoint: AudioClientEndpoint, output: Arc<dyn Au
         fn drop(&mut self) {
             let s = self.0.lock();
             tracing::info!(
-                "audio: stopped after {:.0} s, {} underruns, {:.0} ms dropped",
+                "audio: stopped after {:.0} s: {:.1} s received (peak {:.3}), {} underruns, {:.0} ms dropped",
                 self.1.elapsed().as_secs_f32(),
+                s.received as f32 / (SAMPLE_RATE as f32 * CHANNELS as f32),
+                s.peak,
                 s.underruns,
                 s.dropped as f32 * 1000.0 / (SAMPLE_RATE as f32 * CHANNELS as f32)
             );
@@ -137,6 +150,7 @@ pub(crate) async fn recv_audio(endpoint: AudioClientEndpoint, output: Arc<dyn Au
     let mut pcm = vec![0f32; MAX_FRAME * CHANNELS];
     let mut frame = 480usize;
     let mut packets = 0u64;
+    let mut undecodable = false;
     while let Some(packet) = recv.recv().await? {
         match packet {
             AVPacket::Codec(c) => {
@@ -145,15 +159,24 @@ pub(crate) async fn recv_audio(endpoint: AudioClientEndpoint, output: Arc<dyn Au
                 }
                 tracing::info!("audio: Opus, {} ms frames, {START_MS} ms buffered", frame * 1000 / SAMPLE_RATE as usize);
             }
+            // OpusHead: tells nothing the codec packet does not
+            AVPacket::Media(m) if m.header.is_config => {}
             AVPacket::Media(m) => {
                 let n = decoder.decode(Some(&m.payload), frame, &mut pcm);
                 if n > 0 {
-                    ring.push(&pcm[..n as usize * CHANNELS]);
+                    let pcm = &mut pcm[..n as usize * CHANNELS];
+                    if output.muted() {
+                        pcm.fill(0.0);
+                    }
+                    ring.push(pcm);
+                } else if !std::mem::replace(&mut undecodable, true) {
+                    tracing::warn!("audio: a packet cannot be decoded ({n})");
                 }
                 packets += 1;
                 if packets.is_multiple_of(3000) {
+                    let buffered = ring.buffered_ms();
                     let s = ring.lock();
-                    tracing::debug!("audio: {:.0} ms buffered, {} underruns, {} samples dropped", ring.buffered_ms(), s.underruns, s.dropped);
+                    tracing::debug!("audio: {buffered:.0} ms buffered, {} underruns, {} samples dropped", s.underruns, s.dropped);
                 }
             }
             AVPacket::Hole(h) => {
@@ -163,6 +186,9 @@ pub(crate) async fn recv_audio(endpoint: AudioClientEndpoint, output: Arc<dyn Au
                     let n = decoder.decode(None, frame.min(missing), &mut pcm);
                     if n <= 0 {
                         break;
+                    }
+                    if output.muted() {
+                        pcm.fill(0.0);
                     }
                     ring.push(&pcm[..n as usize * CHANNELS]);
                     missing = missing.saturating_sub(n as usize);
@@ -176,6 +202,13 @@ pub(crate) async fn recv_audio(endpoint: AudioClientEndpoint, output: Arc<dyn Au
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_guests_ignore_the_config_packet() {
+        // they decode it like a frame: it must fail, not play a noise
+        let mut pcm = vec![0f32; MAX_FRAME * CHANNELS];
+        assert!(Decoder::new().unwrap().decode(Some(b"OpusHead\x01\x02\0\0\x80\xbb\0\0\0\0\0"), 480, &mut pcm) <= 0);
+    }
 
     #[test]
     fn ring_waits_then_plays_then_trims() {

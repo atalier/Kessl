@@ -67,6 +67,9 @@ pub enum AppMsg {
     /// From a host: the answer of the person at its screen to an [`ServerMsg::Incoming`] with
     /// an `account` (false as well when nobody answered).
     Answer { session: u64, accept: bool },
+    /// From a host: how many guests are connected to it, each time that changes. Only sent to
+    /// servers that know it (`ServerInfo::presence`).
+    Guests { count: u32 },
     /// From older hosts: the ids of their one-time codes, to route guests holding them.
     /// Ignored (servers say `ServerInfo::codes` false, but an older host may go by what it
     /// saved): kept so that it still parses.

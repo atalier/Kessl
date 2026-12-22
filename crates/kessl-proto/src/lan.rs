@@ -4,7 +4,8 @@
 //! [`PROBE`], and each such host replies [`REPLY`] then a [`Here`] in JSON, straight to the
 //! guest. The reply carries one tag per waiting code (see `kessl_net::lan`): the guest knows its
 //! host as the one whose tag matches the code typed, then connects to it like a share link.
-//! Hosts with no code waiting do not listen, so nobody on the network sees them.
+//! Hosts with no code waiting do not listen, so nobody on the network sees them, unless their
+//! user makes them visible (off by default): they then answer without tags, and guests list them.
 
 use serde::{Deserialize, Serialize};
 
@@ -26,7 +27,7 @@ pub struct Here {
     pub port: u16,
     /// Lowercase hex SHA-256 of the host certificate, pinned by the guest.
     pub fingerprint: String,
-    /// One per code waiting: hex, proves the host knows the code (`kessl_net::lan`).
+    /// One per code waiting (none: only visible): hex, proves the host knows the code (`kessl_net::lan`).
     pub tags: Vec<String>,
 }
 

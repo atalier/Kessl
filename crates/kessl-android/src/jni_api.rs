@@ -70,7 +70,7 @@ pub extern "system" fn Java_app_kessl_core_Native_start(
     bitrate_kbps: jint,
     max_fps: jint,
     input: jboolean,
-    audio: jboolean,
+    muted: jboolean,
     surface: JObject,
 ) -> jlong {
     let result = (|| -> anyhow::Result<Client> {
@@ -98,7 +98,8 @@ pub extern "system" fn Java_app_kessl_core_Native_start(
             bitrate_kbps: bitrate_kbps.max(1000) as u32,
             adaptive: true,
             max_fps: max_fps.max(1) as u32,
-            audio: audio == JNI_TRUE,
+            // always asked for, so that the menu can turn it on
+            audio: true,
             input: input == JNI_TRUE,
             displays: DisplaySelection::Primary,
             fullscreen: true,
@@ -108,7 +109,7 @@ pub extern "system" fn Java_app_kessl_core_Native_start(
             reports: false,
         };
         tracing::info!("connecting: {:?}", cfg.target);
-        Client::start(cfg, window)
+        Client::start(cfg, muted == JNI_TRUE, window)
     })();
     match result {
         Ok(client) => Box::into_raw(Box::new(client)) as jlong,
@@ -151,6 +152,39 @@ pub extern "system" fn Java_app_kessl_core_Native_setBitrate(_env: JNIEnv, _clas
     if let Some(c) = client(handle) {
         c.set_bitrate(kbps.max(1000) as u32);
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_kessl_core_Native_setMuted(_env: JNIEnv, _class: JClass, handle: jlong, muted: jboolean) {
+    if let Some(c) = client(handle) {
+        c.set_muted(muted == JNI_TRUE);
+    }
+}
+
+/// The computers this network shows (`kessl_net::lan::discover`), as a JSON array: `name`, `ip`,
+/// `code` (a one-time code waits there). Null if it cannot look. Blocks about 1.5 s.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_kessl_core_Native_discover(mut env: JNIEnv, _class: JClass) -> jstring {
+    let found = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(anyhow::Error::from)
+        .and_then(|rt| rt.block_on(kessl_net::lan::discover()));
+    let json = match found {
+        Ok(found) => {
+            let list: Vec<_> = found
+                .iter()
+                .filter(|f| !f.here)
+                .map(|f| serde_json::json!({ "name": f.name, "ip": f.ip.to_string(), "code": f.code }))
+                .collect();
+            Some(serde_json::Value::Array(list).to_string())
+        }
+        Err(e) => {
+            tracing::warn!("looking for computers: {e:#}");
+            None
+        }
+    };
+    string_or_null(&mut env, json)
 }
 
 /// The host pointer's shape (PNG, null: none yet).

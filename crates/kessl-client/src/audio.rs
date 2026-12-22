@@ -12,7 +12,10 @@ use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
-pub struct Wasapi;
+pub struct Wasapi {
+    /// Shared with the overlay menu.
+    pub muted: Arc<AtomicBool>,
+}
 
 struct Player {
     stop: Arc<AtomicBool>,
@@ -29,6 +32,10 @@ impl Drop for Player {
 }
 
 impl AudioOutput for Wasapi {
+    fn muted(&self) -> bool {
+        self.muted.load(Ordering::Relaxed)
+    }
+
     fn start(&self, ring: Arc<AudioRing>) -> Result<Box<dyn Send>> {
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {

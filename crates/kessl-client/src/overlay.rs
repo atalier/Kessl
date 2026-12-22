@@ -24,6 +24,9 @@ use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 const MENU_WIDTH: f32 = 300.0;
 const BUTTON_SIZE: f32 = 30.0;
 const TOAST_TIME: Duration = Duration::from_millis(2600);
+/// From the bottom of the window to the last notification.
+const TOAST_BOTTOM: f32 = 64.0;
+const TOAST_HEIGHT: f32 = 34.0;
 /// Fastest overlay refresh: on input, and for animations.
 const INPUT_INTERVAL: Duration = Duration::from_millis(4);
 const ANIMATION_INTERVAL: Duration = Duration::from_millis(16);
@@ -106,7 +109,9 @@ impl Overlay {
     }
 
     pub fn toast(&mut self, text: String) {
-        self.toasts.retain(|(t, _)| *t != text);
+        // "Immersive mode off" takes the place of "Immersive mode on"
+        let subject = |t: &str| t.strip_suffix(" on").or(t.strip_suffix(" off")).unwrap_or(t).to_string();
+        self.toasts.retain(|(t, _)| subject(t) != subject(&text));
         self.toasts.push((text, Instant::now()));
         if self.toasts.len() > 3 {
             self.toasts.remove(0);
@@ -307,32 +312,28 @@ impl Overlay {
                 });
         }
 
-        // notifications, below the button
+        // notifications: always at the same place, one line each, the latest at the bottom
         let now = Instant::now();
         self.toasts.retain(|(_, at)| now.duration_since(*at) < TOAST_TIME);
         if !self.toasts.is_empty() {
-            let top = if button_rect.is_finite() { button_rect.bottom() + 10.0 } else { 12.0 };
-            let top = if self.menu.is_some() { screen.bottom() - 60.0 - 40.0 * self.toasts.len() as f32 } else { top };
-            egui::Area::new(Id::unique("kessl-toasts"))
-                .order(Order::Tooltip)
-                .anchor(Align2::CENTER_TOP, Vec2::new(0.0, top))
-                .interactable(false)
-                .show(ctx, |ui| {
-                    ui.vertical_centered(|ui| {
-                        for (text, at) in &self.toasts {
-                            let left = TOAST_TIME.saturating_sub(now.duration_since(*at)).as_secs_f32();
-                            let alpha = (left / 0.4).min(1.0);
-                            egui::Frame::popup(ui.style())
-                                .fill(style::BG.gamma_multiply(0.92 * alpha))
-                                .stroke(Stroke::new(1.0, Color32::from_white_alpha((30.0 * alpha) as u8)))
-                                .inner_margin(egui::Margin::symmetric(14, 8))
-                                .corner_radius(8.0)
-                                .show(ui, |ui| {
-                                    ui.label(RichText::new(text).color(Color32::WHITE.gamma_multiply(alpha)));
-                                });
-                        }
-                    });
-                });
+            let p = ctx.layer_painter(egui::LayerId::new(Order::Tooltip, Id::unique("kessl-toasts")));
+            for (i, (text, at)) in self.toasts.iter().rev().enumerate() {
+                let left = TOAST_TIME.saturating_sub(now.duration_since(*at)).as_secs_f32();
+                let alpha = (left / 0.4).min(1.0);
+                let color = Color32::WHITE.gamma_multiply(alpha);
+                let mut job = egui::text::LayoutJob::simple_singleline(text.clone(), FontId::proportional(14.0), color);
+                job.wrap = egui::text::TextWrapping::truncate_at_width((screen.width() - 72.0).max(40.0));
+                let galley = p.layout_job(job);
+                let center = Pos2::new(
+                    screen.center().x,
+                    screen.bottom() - TOAST_BOTTOM - TOAST_HEIGHT / 2.0 - i as f32 * (TOAST_HEIGHT + 6.0),
+                );
+                let rect = Rect::from_center_size(center, Vec2::new(galley.size().x + 36.0, TOAST_HEIGHT));
+                let round = TOAST_HEIGHT / 2.0;
+                p.rect_filled(rect, round, style::BG.gamma_multiply(0.88 * alpha));
+                p.rect_stroke(rect, round, Stroke::new(1.0, Color32::from_white_alpha((30.0 * alpha) as u8)), egui::StrokeKind::Inside);
+                p.galley(rect.center() - galley.size() / 2.0, galley, color);
+            }
             let next = self.toasts.iter().map(|(_, at)| TOAST_TIME.saturating_sub(now.duration_since(*at))).min();
             if let Some(next) = next {
                 // fade out smoothly over the last 400 ms
@@ -411,6 +412,12 @@ impl Overlay {
             if r.clicked() {
                 actions.push(Action::ToggleImmersive);
                 self.dirty = true;
+            }
+        }
+        if let Some(muted) = &self.shared.ui.muted {
+            let r = row(ui, "Sound", "", Some(!muted.load(Relaxed)), None, false).on_hover_text("The host's sound, on this computer");
+            if r.clicked() {
+                actions.push(Action::ToggleMute);
             }
         }
         if row(ui, "Metrics", "", Some(self.metrics), None, false).clicked() {

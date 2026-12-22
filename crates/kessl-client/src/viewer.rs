@@ -159,6 +159,11 @@ impl ViewerShared {
         }
     }
 
+    /// The monitor most of the window is on.
+    pub fn monitor(&self) -> isize {
+        unsafe { MonitorFromWindow(self.hwnd(), MONITOR_DEFAULTTONEAREST) }.0 as isize
+    }
+
     pub fn is_focused(&self) -> bool {
         unsafe { GetForegroundWindow() == self.hwnd() }
     }
@@ -614,9 +619,46 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     }
 }
 
-/// Creates a window for a `width`x`height` stream (fitted to the work area), `offset`
-/// pixels from the default position (cascade).
-pub fn create(title: &str, shared: &Arc<ViewerShared>, offset: i32) -> Result<HWND> {
+/// A monitor of this computer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Monitor {
+    pub handle: isize,
+    pub primary: bool,
+    /// Without the taskbar.
+    pub work: RECT,
+}
+
+/// This computer's monitors, left to right.
+pub fn monitors() -> Vec<Monitor> {
+    unsafe extern "system" fn add(monitor: HMONITOR, _: HDC, _: *mut RECT, list: LPARAM) -> windows::core::BOOL {
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        unsafe {
+            if GetMonitorInfoW(monitor, &mut mi).as_bool() {
+                let list = &mut *(list.0 as *mut Vec<Monitor>);
+                list.push(Monitor { handle: monitor.0 as isize, primary: mi.dwFlags & MONITORINFOF_PRIMARY != 0, work: mi.rcWork });
+            }
+        }
+        true.into()
+    }
+    let mut list: Vec<Monitor> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(add), LPARAM(&mut list as *mut _ as isize));
+    }
+    list.sort_by_key(|m| (m.work.left, m.work.top));
+    list
+}
+
+/// Where a new window goes: a monitor without one (`taken`: the monitors of the others). `main`:
+/// it shows the host's main display, which goes to this computer's main monitor if it is free;
+/// the host's other displays leave it that one while they can. With none free: the main monitor.
+pub fn pick_monitor<'a>(monitors: &'a [Monitor], taken: &[isize], main: bool) -> Option<&'a Monitor> {
+    let free = || monitors.iter().filter(|m| !taken.contains(&m.handle));
+    free().find(|m| m.primary == main).or_else(|| free().next()).or_else(|| monitors.iter().find(|m| m.primary))
+}
+
+/// Creates a window for a `width`x`height` stream, fitted to the work area `work` (None: the main
+/// monitor's), `offset` pixels from its center (cascade).
+pub fn create(title: &str, shared: &Arc<ViewerShared>, work: Option<RECT>, offset: i32) -> Result<HWND> {
     let (width, height) = shared.stream_size();
     unsafe {
         let instance = GetModuleHandleW(None)?;
@@ -634,13 +676,16 @@ pub fn create(title: &str, shared: &Arc<ViewerShared>, offset: i32) -> Result<HW
         RegisterClassExW(&wc);
 
         // fit to 90% of the work area, keeping the aspect ratio
-        let mut work = RECT::default();
-        let _ = SystemParametersInfoW(
-            SPI_GETWORKAREA,
-            0,
-            Some(&mut work as *mut _ as *mut _),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        );
+        let work = work.unwrap_or_else(|| {
+            let mut work = RECT::default();
+            let _ = SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some(&mut work as *mut _ as *mut _),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            );
+            work
+        });
         let max_w = ((work.right - work.left) as f64 * 0.9) as u32;
         let max_h = ((work.bottom - work.top) as f64 * 0.9) as u32;
         let scale = (max_w as f64 / width.max(1) as f64).min(max_h as f64 / height.max(1) as f64).min(1.0);
@@ -682,5 +727,24 @@ pub fn create(title: &str, shared: &Arc<ViewerShared>, offset: i32) -> Result<HW
         }
         let _ = ShowWindow(hwnd, SW_SHOW);
         Ok(hwnd)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_window_per_monitor() {
+        let monitor = |handle, primary| Monitor { handle, primary, work: RECT::default() };
+        let three = [monitor(1, false), monitor(2, true), monitor(3, false)];
+        let pick = |taken: &[isize], main| pick_monitor(&three, taken, main).unwrap().handle;
+        assert_eq!(pick(&[], true), 2, "main display, main monitor");
+        assert_eq!(pick(&[2], false), 1);
+        assert_eq!(pick(&[2, 1], false), 3);
+        assert_eq!(pick(&[], false), 1, "the main monitor is left to the main display");
+        assert_eq!(pick(&[1, 3], false), 2, "unless it is the last free one");
+        assert_eq!(pick(&[1, 2, 3], false), 2, "all taken");
+        assert!(pick_monitor(&[], &[], true).is_none());
     }
 }

@@ -397,12 +397,14 @@ impl Drop for Streams {
     }
 }
 
+/// `connected`: called with the guest's name once it is let in.
 pub async fn run_guest(
     ctx: Arc<HostContext>,
     conn: kessl_net::kyproto::Connection,
     quic: kessl_net::quinn::Connection,
     remote: SocketAddr,
     relay_kbps: Option<u32>,
+    connected: impl FnOnce(&str),
 ) -> Result<()> {
     let conn = Arc::new(conn);
     // The control endpoint must be the first one registered (id 0, known by the client).
@@ -425,6 +427,8 @@ pub async fn run_guest(
         bail!("guest {remote} uses protocol v{}", hello.protocol_version);
     }
     tracing::info!("guest {remote} is '{}' prefs={:?}", hello.client_name, hello.prefs);
+
+    connected(&hello.client_name);
 
     // subscribed before the list is read: no change goes unnoticed
     let mut display_changes = ctx.changed.subscribe();
@@ -612,15 +616,20 @@ fn media(is_config: bool, is_key: bool, pts: u64, payload: Bytes) -> AVPacket {
     })
 }
 
+/// The Opus identification header (RFC 7845): stereo, no pre-skip, 48 kHz, no gain.
+const OPUS_HEAD: [u8; 19] = *b"OpusHead\x01\x02\0\0\x80\xbb\0\0\0\0\0";
+
 /// Forwards the computer's sound to one guest over a Kyber audio endpoint (QUIC datagrams +
 /// RaptorQ). The codec packet gives the frame size: the guest's receiver counts the samples
-/// of lost frames with it.
+/// of lost frames with it. It hands over no frame before a config packet: Opus needs none, but
+/// without it guests hear nothing. (Guests that do not skip it get a packet Opus refuses.)
 async fn send_audio(endpoint: AudioServerEndpoint, mut frames: mpsc::Receiver<Arc<AudioPacket>>) -> Result<()> {
     let mut send = endpoint.ready().await?;
     send.send(AVPacket::Codec(CodecPacket {
         header: CodecPacketHeader { codec: AudioCodec::Opus.kyber_id(), rotation: 0, frame_size: crate::audio::FRAME as u16 },
     }))
     .await?;
+    send.send(media(true, false, 0, Bytes::from_static(&OPUS_HEAD))).await?;
     while let Some(p) = frames.recv().await {
         send.send(media(false, true, p.pts_us, p.data.clone())).await?;
     }
@@ -698,5 +707,69 @@ mod tests {
         assert_eq!(max_video_kbps(Some(300)), MIN_KBPS);
         assert_eq!(mbps(10_000), "10 Mbit/s");
         assert_eq!(mbps(2_500), "2.5 Mbit/s");
+    }
+
+    /// The host's sound over a real (loopback) Kyber connection, to the guest's player.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sound_reaches_the_guest() {
+        use kessl_client_core::audio::{AudioOutput, AudioRing};
+        struct Player(Arc<Mutex<Option<Arc<AudioRing>>>>);
+        impl AudioOutput for Player {
+            fn start(&self, ring: Arc<AudioRing>) -> Result<Box<dyn Send>> {
+                *self.0.lock() = Some(ring);
+                Ok(Box::new(()))
+            }
+        }
+        kessl_net::init();
+        let dir = std::env::temp_dir().join(format!("kessl-audio-it-{}", std::process::id()));
+        let identity = kessl_net::identity::HostIdentity::load_or_create(&dir, false).unwrap();
+        let (server, _raw) =
+            kessl_net::endpoint::server_endpoint("127.0.0.1:0".parse().unwrap(), identity.cert.clone(), identity.key()).unwrap();
+        let link = kessl_proto::link::ShareLink {
+            host: "127.0.0.1".into(),
+            port: server.local_addr().unwrap().port(),
+            token: identity.token.clone(),
+            fingerprint: identity.fingerprint.clone(),
+        };
+        let token = identity.token.clone();
+        let (id_tx, id_rx) = tokio::sync::oneshot::channel();
+        let host = tokio::spawn(async move {
+            let incoming = server.accept().await.unwrap();
+            let (conn, _, _) = kessl_net::endpoint::accept_guest(incoming, |t| t == token).await.unwrap();
+            let (id, endpoint) = conn.register_audio_endpoint(AudioProtocol::UnreliableFec).await.unwrap();
+            let _ = id_tx.send(id);
+            let (frames, rx) = mpsc::channel(20);
+            let sending = tokio::spawn(send_audio(endpoint, rx));
+            // 200 frames of a tone, 10 ms each
+            let mut encoder = crate::audio::Encoder::new().unwrap();
+            for n in 0..200usize {
+                let pcm: Vec<f32> = (0..crate::audio::FRAME)
+                    .flat_map(|i| [((n * crate::audio::FRAME + i) as f32 * 0.0576).sin() * 0.5; 2])
+                    .collect();
+                let data = encoder.encode(&pcm).unwrap();
+                if frames.send(Arc::new(AudioPacket { pts_us: n as u64 * 10_000, data })).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            sending.abort();
+        });
+        let cc = kessl_net::endpoint::connect(&link).await.unwrap();
+        let endpoint = cc.conn.connect_audio_endpoint(id_rx.await.unwrap(), AudioProtocol::UnreliableFec).unwrap();
+        let ring = Arc::new(Mutex::new(None));
+        let guest = tokio::spawn(kessl_client_core::audio::recv_audio(endpoint, Arc::new(Player(ring.clone()))));
+        let mut peak = 0f32;
+        for _ in 0..300 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            let mut out = vec![0f32; 960];
+            if let Some(ring) = ring.lock().as_ref() {
+                ring.pull(&mut out);
+            }
+            peak = out.iter().fold(peak, |m, v| m.max(v.abs()));
+        }
+        guest.abort();
+        host.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(peak > 0.3, "the guest hears nothing (peak {peak})");
     }
 }

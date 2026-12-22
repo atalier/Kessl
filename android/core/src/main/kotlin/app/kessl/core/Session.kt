@@ -33,6 +33,8 @@ sealed interface SessionEvent {
     data object InputReady : SessionEvent
     /** A game on the host makes gamepad [id] vibrate (motor speeds 0..65535; both 0: stop). */
     data class Rumble(val id: Int, val large: Int, val small: Int) : SessionEvent
+    /** The host cannot use gamepad [id]: it lacks the driver that makes virtual controllers. */
+    data class GamepadRefused(val id: Int) : SessionEvent
     /** The host pointer: hide it, or show it with shape [serial] (fetch it with [Session.cursorPng]). */
     data class Cursor(val visible: Boolean, val serial: Long, val xHot: Int, val yHot: Int) : SessionEvent
     /** The host pointer's hotspot is at ([x], [y]) on host display [displayId], in its pixels. */
@@ -49,8 +51,8 @@ data class SessionConfig(
     val bitrateKbps: Int,
     val maxFps: Int = 60,
     val input: Boolean = true,
-    /** The host's sound. */
-    val audio: Boolean = true,
+    /** Starts without the host's sound ([Session.setMuted] changes it). */
+    val muted: Boolean = false,
 )
 
 /**
@@ -61,7 +63,7 @@ class Session private constructor(private var handle: Long) {
     companion object {
         /** Throws IllegalArgumentException if it cannot start (a bad link...). */
         fun start(config: SessionConfig, surface: Surface): Session = Session(
-            Native.start(config.target, config.clientName, config.codecs, config.bitrateKbps, config.maxFps, config.input, config.audio, surface),
+            Native.start(config.target, config.clientName, config.codecs, config.bitrateKbps, config.maxFps, config.input, config.muted, surface),
         )
     }
 
@@ -94,6 +96,7 @@ class Session private constructor(private var handle: Long) {
     }
 
     fun setBitrate(kbps: Int) = withHandle(Unit) { Native.setBitrate(it, kbps) }
+    fun setMuted(muted: Boolean) = withHandle(Unit) { Native.setMuted(it, muted) }
     fun cursorPng(): ByteArray? = withHandle(null) { Native.cursorPng(it) }
 
     /** A key as a set 1 scancode (0xE0xx: extended), see [Keys]. */
@@ -143,6 +146,7 @@ private fun parseEvent(o: JSONObject): SessionEvent? = when (o.getString("type")
     "displays" -> SessionEvent.Displays(displays(o.optJSONArray("displays")))
     "input" -> SessionEvent.InputReady
     "rumble" -> SessionEvent.Rumble(o.getInt("id"), o.getInt("large"), o.getInt("small"))
+    "gamepadRefused" -> SessionEvent.GamepadRefused(o.getInt("id"))
     "cursor" -> SessionEvent.Cursor(o.getBoolean("visible"), o.getLong("serial"), o.getInt("xhot"), o.getInt("yhot"))
     "cursorPos" -> SessionEvent.CursorPos(o.getInt("display"), o.getInt("x"), o.getInt("y"))
     "ended" -> SessionEvent.Ended(if (o.isNull("error")) null else o.getString("error"))

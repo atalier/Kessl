@@ -95,6 +95,7 @@ pub struct ServerAccount {
 pub enum HostEvent {
     /// Listening. With the share link guests can use, when the host accepts links.
     Ready(Option<ShareLink>),
+    /// `NAME (address)`, for the person at the screen; the same text when it leaves.
     GuestConnected(String),
     GuestLeft(String),
     /// Sharing through the server: state changes.
@@ -221,6 +222,8 @@ pub async fn serve(
     let token: Option<Arc<str>> = cfg.allow_link.then(|| identity.token.clone().into());
     let one_time = Arc::new(OneTimeTokens::default());
     let relays = Arc::new(RelayBinds::default());
+    // told to the server: the account's other computers see that this one is in use
+    let guests = Arc::new(tokio::sync::watch::channel(0u32).0);
     let registration = cfg.server.clone().map(|account| {
         let events = events.clone();
         let reg = kessl_net::rendezvous::HostRegistration {
@@ -231,6 +234,7 @@ pub async fn serve(
             relays: relays.clone(),
             events: Arc::new(move |state| events(HostEvent::Server(state))),
             confirm: cfg.confirm.clone(),
+            guests: guests.subscribe(),
         };
         tokio::spawn(kessl_net::rendezvous::host_loop(endpoint.clone(), raw, reg))
     });
@@ -247,6 +251,7 @@ pub async fn serve(
                 let fingerprint = identity.fingerprint.clone();
                 let relays = relays.clone();
                 let events = events.clone();
+                let guests = guests.clone();
                 tokio::spawn(async move {
                     let authorize = |t: &str| {
                         one_time.take(t)
@@ -259,13 +264,16 @@ pub async fn serve(
                             let relay = relays.claim(remote);
                             let relay_kbps = relay.as_ref().and_then(|r| r.max_kbps);
                             tracing::info!("guest {remote} authenticated");
-                            events(HostEvent::GuestConnected(remote.to_string()));
-                            if let Err(e) = session::run_guest(ctx, conn, quic, remote, relay_kbps).await {
+                            let mut present = None;
+                            let connected = |name: &str| {
+                                present = Some(Present::new(format!("{name} ({})", remote.ip().to_canonical()), events, guests));
+                            };
+                            if let Err(e) = session::run_guest(ctx, conn, quic, remote, relay_kbps, connected).await {
                                 tracing::warn!("guest {remote} session ended with error: {e:#}");
                             } else {
                                 tracing::info!("guest {remote} disconnected");
                             }
-                            events(HostEvent::GuestLeft(remote.to_string()));
+                            drop(present);
                             drop(relay);
                         }
                         Err(e) => tracing::warn!("{e:#}"),
@@ -282,6 +290,34 @@ pub async fn serve(
     lan.abort();
     endpoint.close(0u32.into(), b"host shutdown");
     Ok(())
+}
+
+/// A guest that is connected: announced, counted, and said to have left when dropped.
+struct Present {
+    label: String,
+    events: Arc<dyn Fn(HostEvent) + Send + Sync>,
+    guests: Arc<tokio::sync::watch::Sender<u32>>,
+}
+
+impl Present {
+    fn new(label: String, events: Arc<dyn Fn(HostEvent) + Send + Sync>, guests: Arc<tokio::sync::watch::Sender<u32>>) -> Self {
+        guests.send_modify(|n| *n += 1);
+        events(HostEvent::GuestConnected(label.clone()));
+        Self { label, events, guests }
+    }
+}
+
+impl Drop for Present {
+    fn drop(&mut self) {
+        self.guests.send_modify(|n| *n -= 1);
+        (self.events)(HostEvent::GuestLeft(self.label.clone()));
+    }
+}
+
+/// Whether guests' gamepads work on this computer (on Windows: the ViGEmBus driver is there).
+#[cfg(windows)]
+pub fn gamepads_available() -> bool {
+    vigem_client::Client::connect().is_ok()
 }
 
 /// The IPv4 address guests with a code find the host at: the one it listens on (any for a

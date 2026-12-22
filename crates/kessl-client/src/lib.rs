@@ -19,7 +19,7 @@ use kessl_client_core::quality;
 use kessl_client_core::session::{self, EventSink, InputBridge, UiEvent};
 use kessl_proto::server::SessionReport;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::time::Duration;
 
 /// Runs the client until its windows are closed or the session ends.
@@ -52,7 +52,7 @@ pub fn run_with(mut cfg: ClientConfig, on_connected: impl FnOnce(&str), on_repor
     let input = if cfg.input {
         // the self test must not touch the local clipboard
         let clipboard = std::env::var("KESSL_INPUT_SELFTEST").is_err();
-        match input::ClientInput::new(clipboard) {
+        match input::ClientInput::new(clipboard, sink.clone()) {
             Ok(i) => Some(i),
             Err(e) => {
                 tracing::warn!("input disabled: {e:#}");
@@ -63,13 +63,14 @@ pub fn run_with(mut cfg: ClientConfig, on_connected: impl FnOnce(&str), on_repor
         None
     };
 
+    let muted = Arc::new(AtomicBool::new(false));
     let session = {
         let sink = sink.clone();
         let cfg = cfg.clone();
         let rtt_us = rtt_us.clone();
         let input = input.clone().map(|i| i as Arc<dyn InputBridge>);
         let quality = quality.clone();
-        let audio = cfg.audio.then(|| Arc::new(audio::Wasapi) as Arc<dyn kessl_client_core::audio::AudioOutput>);
+        let audio = cfg.audio.then(|| Arc::new(audio::Wasapi { muted: muted.clone() }) as Arc<dyn kessl_client_core::audio::AudioOutput>);
         runtime.spawn(async move {
             let res = session::run(cfg, sink.clone(), shutdown_rx, rtt_us, input, audio, quality).await;
             sink.send(UiEvent::Ended(res));
@@ -112,8 +113,9 @@ pub fn run_with(mut cfg: ClientConfig, on_connected: impl FnOnce(&str), on_repor
         DisplaySelection::All => vec![primary],
         DisplaySelection::These(ids) => ids.clone(),
     };
+    let muted = cfg.audio.then_some(muted);
     let (ui, actions) =
-        controller::SessionUi::new(welcome.host_name, welcome.displays, input, cfg.bitrate_kbps, rtt_us, relayed);
+        controller::SessionUi::new(welcome.host_name, welcome.displays, input, cfg.bitrate_kbps, rtt_us, relayed, muted);
     let result = (|| {
         let mut controller = controller::Controller::new(ui, control, events, &sink, actions)?;
         controller.follow_all = cfg.displays == DisplaySelection::All;
@@ -124,7 +126,7 @@ pub fn run_with(mut cfg: ClientConfig, on_connected: impl FnOnce(&str), on_repor
             controller.sync_displays();
         }
         if cfg.fullscreen {
-            controller.toggle_fullscreen_all();
+            controller.fullscreen_all();
         }
         if cfg.record {
             controller.record_all();

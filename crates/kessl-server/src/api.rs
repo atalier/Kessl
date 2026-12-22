@@ -99,6 +99,7 @@ async fn info(State(st): State<AppState>) -> Json<ServerInfo> {
         relay: st.rdv.relay_enabled(),
         // older apps read it: one-time codes do not go through servers any more
         codes: false,
+        presence: true,
     })
 }
 
@@ -185,6 +186,8 @@ async fn computers(State(st): State<AppState>, auth: AppAuth) -> ApiResult<Compu
     let shared = db::shared_with(&st.db, auth.user.id).await?;
     let computer = |c: db::Computer, owner: Option<UserInfo>, co_owner: bool| Computer {
         online: st.is_online(c.id),
+        // someone it is merely shared with is not told when the owner uses it
+        guests: if owner.is_none() || co_owner { st.rdv.guests(c.id) } else { 0 },
         last_seen: c.last_seen_at.map(|t| t.timestamp()),
         id: c.id,
         name: c.name,

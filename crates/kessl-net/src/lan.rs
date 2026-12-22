@@ -11,7 +11,11 @@
 //!
 //! Neither reveals the code: guessing it from a tag heard on the network takes up to 2^50 slow
 //! derivations, and a code lasts [`CODE_LIFETIME`]. A host listens only while it has a code
-//! waiting, and answers only addresses of its own networks.
+//! waiting, or while its user makes it visible ([`CodeBook::set_visible`], off by default), and
+//! answers only addresses of its own networks.
+//!
+//! A visible host is listed by [`discover`]: its name, address and certificate fingerprint. That
+//! lets nobody in: a guest still needs a code (or the account, or the link).
 
 use crate::endpoint::ring_constant_time_eq;
 use anyhow::{Context, Result, bail};
@@ -19,6 +23,7 @@ use kessl_proto::lan::{Here, PORT, PROBE};
 use kessl_proto::link::ShareLink;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
@@ -38,6 +43,10 @@ const FIND_TIME: Duration = Duration::from_millis(2000);
 /// Probes a guest sends, this far apart (a datagram may be lost).
 const PROBES: u32 = 3;
 const PROBE_INTERVAL: Duration = Duration::from_millis(500);
+/// How long a guest lists the computers around.
+const DISCOVER_TIME: Duration = Duration::from_millis(1500);
+/// Computers listed at most.
+const MAX_FOUND: usize = 64;
 /// Hosts a guest checks the tags of, at most (each costs a slow derivation).
 const MAX_HOSTS: usize = 16;
 
@@ -102,12 +111,14 @@ struct Code {
 /// A host's one-time codes: made on demand, each valid once for [`CODE_LIFETIME`].
 pub struct CodeBook {
     codes: Mutex<Vec<Code>>,
+    /// Answer guests even with no code waiting.
+    visible: AtomicBool,
     changed: watch::Sender<()>,
 }
 
 impl Default for CodeBook {
     fn default() -> Self {
-        Self { codes: Mutex::default(), changed: watch::channel(()).0 }
+        Self { codes: Mutex::default(), visible: AtomicBool::new(false), changed: watch::channel(()).0 }
     }
 }
 
@@ -132,6 +143,22 @@ impl CodeBook {
         }
         self.changed.send_replace(());
         shown
+    }
+
+    /// Shows this host to everyone on its networks ([`discover`]), code or not.
+    pub fn set_visible(&self, visible: bool) {
+        if self.visible.swap(visible, Ordering::Relaxed) != visible {
+            self.changed.send_replace(());
+        }
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.visible.load(Ordering::Relaxed)
+    }
+
+    /// Whether the host answers guests now.
+    fn answers(&self) -> bool {
+        self.is_visible() || !self.is_empty()
     }
 
     /// Ends every code not used yet.
@@ -210,12 +237,12 @@ pub struct Announce {
     pub fingerprint: String,
 }
 
-/// Answers guests looking for a code of `codes`, while there is one: on UDP [`PORT`] of `ip`
+/// Answers guests looking for a code of `codes`, while there is one or the host is visible: on UDP [`PORT`] of `ip`
 /// (the host's own address; unspecified for every network). Runs until dropped.
 pub async fn serve(codes: Arc<CodeBook>, announce: Announce, ip: Ipv4Addr) {
     let mut changed = codes.subscribe();
     loop {
-        while codes.is_empty() {
+        while !codes.answers() {
             if changed.changed().await.is_err() {
                 return;
             }
@@ -223,15 +250,16 @@ pub async fn serve(codes: Arc<CodeBook>, announce: Announce, ip: Ipv4Addr) {
         let socket = match bind(SocketAddr::from((ip, PORT))) {
             Ok(s) => s,
             Err(e) => {
-                tracing::warn!("cannot answer guests with a one-time code (UDP {PORT}): {e}");
+                tracing::warn!("cannot answer guests on the local network (UDP {PORT}): {e}");
                 // another program may hold the port: try again later, or at the next code
                 let _ = tokio::time::timeout(Duration::from_secs(30), changed.changed()).await;
                 continue;
             }
         };
-        tracing::info!("one-time code: answering on the local network (UDP {PORT})");
+        let why = if codes.is_visible() { "visible" } else { "one-time code" };
+        tracing::info!("{why}: answering on the local network (UDP {PORT})");
         answer(&socket, &codes, &announce, &mut changed).await;
-        tracing::info!("no one-time code left: no longer answering on the local network");
+        tracing::info!("not visible, no one-time code left: no longer answering on the local network");
     }
 }
 
@@ -241,7 +269,7 @@ fn bind(addr: SocketAddr) -> std::io::Result<UdpSocket> {
     UdpSocket::from_std(socket)
 }
 
-/// Answers probes on `socket` until no code is left.
+/// Answers probes on `socket` until the host is not visible and no code is left.
 async fn answer(socket: &UdpSocket, codes: &Arc<CodeBook>, announce: &Announce, changed: &mut watch::Receiver<()>) {
     let fingerprint = announce.fingerprint.to_ascii_lowercase();
     let mut buf = [0u8; 64];
@@ -251,7 +279,10 @@ async fn answer(socket: &UdpSocket, codes: &Arc<CodeBook>, announce: &Announce, 
             let (codes, fingerprint) = (codes.clone(), fingerprint.clone());
             let _ = tokio::task::spawn_blocking(move || drop(codes.proven(&fingerprint))).await;
         }
-        let Some(expiry) = codes.next_expiry() else { return };
+        if !codes.answers() {
+            return;
+        }
+        let expiry = codes.next_expiry();
         tokio::select! {
             received = socket.recv_from(&mut buf) => match received {
                 Ok((n, from)) if &buf[..n] == PROBE => {
@@ -260,12 +291,12 @@ async fn answer(socket: &UdpSocket, codes: &Arc<CodeBook>, announce: &Announce, 
                         continue;
                     }
                     let tags = codes.tags(&fingerprint);
-                    if tags.is_empty() {
+                    if tags.is_empty() && !codes.is_visible() {
                         return;
                     }
                     let here = Here { name: announce.name.clone(), port: announce.port, fingerprint: fingerprint.clone(), tags };
                     match socket.send_to(&here.to_datagram(), from).await {
-                        Ok(_) => tracing::info!("answered a guest looking for a one-time code ({from})"),
+                        Ok(_) => tracing::debug!("answered a guest looking for computers ({from})"),
                         Err(e) => tracing::debug!("cannot answer {from}: {e}"),
                     }
                 }
@@ -281,7 +312,7 @@ async fn answer(socket: &UdpSocket, codes: &Arc<CodeBook>, announce: &Announce, 
                     return;
                 }
             }
-            _ = tokio::time::sleep_until(expiry.into()) => {}
+            () = async { tokio::time::sleep_until(expiry.expect("checked").into()).await }, if expiry.is_some() => {}
         }
     }
 }
@@ -336,62 +367,124 @@ fn probe_targets(port: u16) -> Vec<SocketAddr> {
 
 async fn find_at(code: &str, targets: &[SocketAddr], wait: Duration) -> Result<ShareLink> {
     let code = normalize_code(code).context("this is not a Kessl code (10 letters and digits)")?;
-    let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).context("cannot look for the computer")?;
-    socket.set_broadcast(true)?;
-    socket.set_nonblocking(true)?;
-    let socket = UdpSocket::from_std(socket)?;
-    let deadline = tokio::time::Instant::now() + wait;
-    let mut next_probe = tokio::time::Instant::now();
-    let mut probes = 0;
     let mut checked: Vec<(String, Proof)> = Vec::new();
-    let mut buf = vec![0u8; 8192];
-    loop {
-        if probes < PROBES && tokio::time::Instant::now() >= next_probe {
-            for target in targets {
-                if let Err(e) = socket.send_to(PROBE, target).await {
-                    tracing::debug!("cannot ask {target}: {e}");
-                }
-            }
-            probes += 1;
-            next_probe += PROBE_INTERVAL;
-        }
-        let until = if probes < PROBES { next_probe.min(deadline) } else { deadline };
-        let received = match tokio::time::timeout_at(until, socket.recv_from(&mut buf)).await {
-            Err(_) if tokio::time::Instant::now() >= deadline => break,
-            Err(_) => continue,
-            // Windows reports an ICMP "unreachable" (no host on this address) here
-            Ok(Err(e)) => {
-                tracing::debug!("looking for the computer: {e}");
-                continue;
-            }
-            Ok(Ok(received)) => received,
-        };
-        let (n, from) = received;
-        let Some(here) = Here::parse(&buf[..n]) else { continue };
-        let fingerprint = here.fingerprint.to_ascii_lowercase();
-        let proof = match checked.iter().find(|(fp, _)| *fp == fingerprint) {
+    let mut search = Search::new(targets, wait)?;
+    while let Some((here, ip)) = search.next().await {
+        let proof = match checked.iter().find(|(fp, _)| *fp == here.fingerprint) {
             Some((_, p)) => p.clone(),
-            None if checked.len() >= MAX_HOSTS => continue,
+            // visible, with no code waiting: not worth a derivation
+            None if here.tags.is_empty() || checked.len() >= MAX_HOSTS => continue,
             None => {
-                let (c, fp) = (code.clone(), fingerprint.clone());
+                let (c, fp) = (code.clone(), here.fingerprint.clone());
                 let p = tokio::task::spawn_blocking(move || proof(&c, &fp)).await?;
-                checked.push((fingerprint.clone(), p.clone()));
+                checked.push((here.fingerprint.clone(), p.clone()));
                 p
             }
         };
         if here.tags.iter().any(|t| ring_constant_time_eq(t.to_ascii_lowercase().as_bytes(), proof.tag.as_bytes())) {
-            let ip = match from.ip() {
-                IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or(IpAddr::V6(ip), IpAddr::V4),
-                ip => ip,
-            };
             tracing::info!("{} ({ip}) has the code", here.name);
-            return Ok(ShareLink { host: ip.to_string(), port: here.port, token: proof.token, fingerprint });
+            return Ok(ShareLink { host: ip.to_string(), port: here.port, token: proof.token, fingerprint: here.fingerprint });
         }
     }
     bail!(
         "no computer on this network has this code: check it, or ask for a new one (a code works once, within 10 \
          minutes, on the same network)"
     )
+}
+
+/// A computer that shows itself on the local network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    pub name: String,
+    pub ip: IpAddr,
+    pub port: u16,
+    pub fingerprint: String,
+    /// A one-time code waits there.
+    pub code: bool,
+    /// It is this computer.
+    pub here: bool,
+}
+
+/// The computers on the local network that answer: those their user made visible, and those with
+/// a one-time code waiting. By name; takes about a second and a half.
+pub async fn discover() -> Result<Vec<Found>> {
+    discover_at(&probe_targets(PORT), DISCOVER_TIME).await
+}
+
+async fn discover_at(targets: &[SocketAddr], wait: Duration) -> Result<Vec<Found>> {
+    let own: Vec<IpAddr> = if_addrs::get_if_addrs().unwrap_or_default().into_iter().map(|i| i.ip()).collect();
+    let mut found: Vec<Found> = Vec::new();
+    let mut search = Search::new(targets, wait)?;
+    while let Some((here, ip)) = search.next().await {
+        let local = ip.is_loopback() || own.contains(&ip);
+        if let Some(f) = found.iter_mut().find(|f| f.fingerprint == here.fingerprint) {
+            f.here |= local;
+        } else if found.len() < MAX_FOUND {
+            found.push(Found {
+                // shown as it is: no line breaks, not endless
+                name: here.name.chars().filter(|c| !c.is_control()).take(64).collect(),
+                ip,
+                port: here.port,
+                code: !here.tags.is_empty(),
+                fingerprint: here.fingerprint,
+                here: local,
+            });
+        }
+    }
+    found.sort_by_key(|f| f.name.to_lowercase());
+    Ok(found)
+}
+
+/// Asks for hosts, a few times, and gives their answers until its time is over.
+struct Search<'a> {
+    socket: UdpSocket,
+    targets: &'a [SocketAddr],
+    deadline: tokio::time::Instant,
+    next_probe: tokio::time::Instant,
+    probes: u32,
+    buf: Vec<u8>,
+}
+
+impl<'a> Search<'a> {
+    fn new(targets: &'a [SocketAddr], wait: Duration) -> Result<Self> {
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).context("cannot look for computers")?;
+        socket.set_broadcast(true)?;
+        socket.set_nonblocking(true)?;
+        let now = tokio::time::Instant::now();
+        Ok(Self { socket: UdpSocket::from_std(socket)?, targets, deadline: now + wait, next_probe: now, probes: 0, buf: vec![0; 8192] })
+    }
+
+    /// The next answer (its fingerprint in lowercase) and where it comes from. The same host
+    /// answers several times.
+    async fn next(&mut self) -> Option<(Here, IpAddr)> {
+        loop {
+            if tokio::time::Instant::now() >= self.deadline {
+                return None; // even if answers keep coming
+            }
+            if self.probes < PROBES && tokio::time::Instant::now() >= self.next_probe {
+                for target in self.targets {
+                    if let Err(e) = self.socket.send_to(PROBE, *target).await {
+                        tracing::debug!("cannot ask {target}: {e}");
+                    }
+                }
+                self.probes += 1;
+                self.next_probe += PROBE_INTERVAL;
+            }
+            let until = if self.probes < PROBES { self.next_probe.min(self.deadline) } else { self.deadline };
+            let (n, from) = match tokio::time::timeout_at(until, self.socket.recv_from(&mut self.buf)).await {
+                Err(_) => continue,
+                // Windows reports an ICMP "unreachable" (no host on this address) here
+                Ok(Err(e)) => {
+                    tracing::debug!("looking for computers: {e}");
+                    continue;
+                }
+                Ok(Ok(received)) => received,
+            };
+            let Some(mut here) = Here::parse(&self.buf[..n]) else { continue };
+            here.fingerprint.make_ascii_lowercase();
+            return Some((here, from.ip().to_canonical()));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -501,6 +594,38 @@ mod tests {
         assert_eq!((link.host.as_str(), link.port, link.fingerprint.as_str()), ("127.0.0.1", 9500, fp.as_str()));
         assert!(codes.take(&link.token, &fp), "the link's token is the code's");
         // the code used: the host stops answering
+        tokio::time::timeout(Duration::from_secs(2), answering).await.expect("stops").unwrap();
+    }
+
+    /// A visible host is listed without a code, and no longer once hidden.
+    #[tokio::test]
+    async fn visible_hosts_are_listed() {
+        let codes = Arc::new(CodeBook::default());
+        let fp = "ab".repeat(32);
+        let announce = Announce { name: "DESK".into(), port: 9500, fingerprint: fp.clone() };
+        let socket = bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let target = [socket.local_addr().unwrap()];
+        codes.set_visible(true);
+        let answering = tokio::spawn({
+            let codes = codes.clone();
+            async move {
+                let mut changed = codes.subscribe();
+                answer(&socket, &codes, &announce, &mut changed).await;
+            }
+        });
+        let wait = Duration::from_millis(700);
+        let found = discover_at(&target, wait).await.unwrap();
+        assert_eq!(found.len(), 1, "once, though it answers several probes");
+        assert_eq!((found[0].name.as_str(), found[0].port, found[0].code, found[0].here), ("DESK", 9500, false, true));
+        assert!(find_at("0000-0000-00", &target, wait).await.is_err(), "being listed lets nobody in");
+
+        let code = codes.create();
+        assert!(discover_at(&target, wait).await.unwrap()[0].code);
+        let link = find_at(&code, &target, Duration::from_secs(2)).await.unwrap();
+        assert!(codes.take(&link.token, &fp));
+        assert!(!discover_at(&target, wait).await.unwrap()[0].code, "still visible once the code is used");
+
+        codes.set_visible(false);
         tokio::time::timeout(Duration::from_secs(2), answering).await.expect("stops").unwrap();
     }
 }

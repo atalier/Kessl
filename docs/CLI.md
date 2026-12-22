@@ -36,6 +36,7 @@ shows the version and the commit it was built from.
 | `--new-token` | New access token: revokes every link shared before |
 | `--config-dir <dir>` | Folder of the host certificate and token |
 | `--view-only` | Ignore keyboard, mouse and clipboard from guests |
+| `--visible` | Show this computer's name to the others [on this network](USER-GUIDE.md#computers-on-this-network); they still need a code, the link or your account to connect |
 | `--no-server` | Not through the server this computer is signed in to (needs `--share-link` or `--code`) |
 | `--test-pattern` | Stream a moving test pattern instead of the desktop |
 
