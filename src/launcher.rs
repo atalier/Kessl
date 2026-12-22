@@ -628,6 +628,9 @@ impl Launcher {
                             let retry = if retrying { " (retrying)" } else { "" };
                             s.server = Some((false, format!("Server unreachable: {reason}{retry}")))
                         }
+                        kessl_host::HostEvent::Server(HostLink::NotShared { reason }) => {
+                            s.server = Some((false, format!("Not shared through the server: {reason}")))
+                        }
                         kessl_host::HostEvent::Server(HostLink::Incoming { .. }) => {}
                     }
                     ctx.request_repaint();

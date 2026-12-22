@@ -125,6 +125,35 @@ server:
 - The host derives each code's token and tag once. Checking a token is a constant-time
   comparison, so a flood of attempts costs it no PBKDF2.
 
+**Registration and limits.** With `KESSL_REGISTRATION`, anyone creates an account: a pending
+`registrations` row (argon2 hash, 24 h) and a link mailed over SMTP (lettre, rustls). The account
+exists once the link is confirmed (a button, since mail scanners open links). Answers never tell
+whether an address has an account. Accounts carry limits (`users.max_computers`, `max_relayed`,
+`max_relay_kbps`, NULL for unlimited); registered accounts get the server's defaults, other
+accounts none:
+
+- The rendezvous refuses a `Host` beyond the account's computers shared at a time (`Error`, then
+  closes). Newer hosts wait for the answer to `Host` before calling themselves shared, and ask
+  again every 30 s.
+- The relay counts a relayed connection against the guest's account and the computer's owner
+  until either side has been silent for 3 s (QUIC keep-alives flow every 500 ms each way).
+- The bitrate cap is a token bucket each way at the relay (300 ms of burst). `Relay { max_kbps }`
+  tells both sides; the host keeps the video at 70 % of it, leaving room for FEC (30 %) and QUIC.
+
+With `KESSL_REGISTRATION=approval`, the link confirms the address (`registrations.confirmed_at`)
+and the request waits 30 days for an administrator. Bans disable the account with a reason (shown
+at sign-in and to its apps at `Hello`) and keep a SHA-256 of the address in `banned_emails`, so
+the address cannot come back after deletion.
+
+**Personal data.** `/privacy` is written from the server's settings. People download their data
+(`/account/data`, JSON), rename themselves and delete their account. Self-registered accounts
+unused for two years are deleted after a mail 30 days before. With `KESSL_LEGAL_RECORDS` (French
+law for services open to the public: law 2004-575 art. 6, decree 2021-1362), `connection_records`
+keeps account creations, web sign-ins, app connections and connection requests with their
+address for a year, and `closed_accounts` a deleted account's address five years and name one
+year; nothing more is collected for them. The web takes the client address from
+`X-Forwarded-For` only when the connection comes from a private address (the proxy).
+
 ## Unattended access
 
 - **Sharing at sign-in**: Kessl starts in the notification area from the user's `Run` key.
@@ -139,7 +168,9 @@ server:
 - Hardware video pipeline, H.264 and HEVC, up to 240 fps; several displays.
 - Keyboard, mouse (absolute and relative), pointer shape, clipboard, gamepads with vibration,
   sound.
-- Accounts with single sign-on, rendezvous, hole punching and relay; share links on the local
+- Accounts with single sign-on or self-registration (confirmed by mail, optionally approved),
+  per-account limits on sharing and on the relay, bans, a privacy page, data download and account
+  deletion, legal records; rendezvous, hole punching and relay; share links on the local
   network (off by default); one-time codes on the local network, for guests without an account
   (the Android TV app included).
 - Other accounts of the same server, per computer, with a question to the person at the screen.

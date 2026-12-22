@@ -2,7 +2,8 @@
 
 use crate::auth::{self, Admin, MIN_PASSWORD, Session};
 use crate::oidc::{self, Identity, Oidc};
-use crate::pages::{self, NewUserValues};
+use crate::pages::{self, NewUserValues, UsersExtra};
+use crate::privacy::ClientAddr;
 use crate::{AppState, api, db};
 use axum::Router;
 use axum::extract::{Form, Path, Query, State};
@@ -41,7 +42,7 @@ impl IntoResponse for WebError {
     }
 }
 
-type WebResult = Result<Response, WebError>;
+pub(crate) type WebResult = Result<Response, WebError>;
 
 pub fn router(state: AppState) -> Router {
     Router::new()
@@ -66,10 +67,12 @@ pub fn router(state: AppState) -> Router {
         .route("/organisations/{id}/delete", post(delete_organisation))
         .route("/account", get(account))
         .route("/account/password", post(change_password))
+        .route("/account/name", post(change_name))
         .route("/account/signout-others", post(signout_others))
         .route("/admin/users", get(users).post(create_user))
         .route("/admin/users/{id}", get(user_page).post(update_user))
         .route("/admin/users/{id}/password", post(reset_password))
+        .route("/admin/users/{id}/limits", post(set_limits))
         .route("/admin/users/{id}/delete", post(delete_user))
         .route("/admin/users/{id}/unlink-sso", post(unlink_sso))
         .route("/admin/connections", get(connections))
@@ -80,6 +83,9 @@ pub fn router(state: AppState) -> Router {
         .route("/static/style.css", get(stylesheet))
         .route("/healthz", get(|| async { "ok" }))
         .merge(api::routes())
+        .merge(crate::register::routes())
+        .merge(crate::moderation::routes())
+        .merge(crate::privacy::routes())
         .layer(middleware::map_response(security_headers))
         .with_state(state)
 }
@@ -136,10 +142,19 @@ impl Done {
         Some(match self.done.as_deref()? {
             "created" => "User added.",
             "saved" => "Changes saved.",
+            "limits" => "Limits saved.",
+            "welcome" => "Your account is ready: install Kessl on a computer and sign in to this server to share it.",
             "password" => "Password saved.",
             "deleted" => "User deleted.",
             "signedout" => "Every other browser is signed out.",
             "unlinked" => "Single sign-on unlinked.",
+            "name" => "Name saved.",
+            "banned" => "Banned: signed out everywhere, and the address cannot register again.",
+            "unbanned" => "Ban lifted: the account can sign in again.",
+            "lifted" => "Ban lifted: the address can register again.",
+            "approved" => "Account created: its owner was told by mail.",
+            "refused" => "Request refused: its owner was told by mail.",
+            "gone" => "This request is no longer waiting (answered by another administrator, or expired).",
             "computer" => "The computer is signed out.",
             "allowed" => "They can connect now (the person at the computer's screen accepts each session).",
             "removed" => "Removed: they can no longer connect.",
@@ -548,7 +563,7 @@ async fn login_page(State(st): State<AppState>, headers: HeaderMap, Query(q): Qu
     if auth::load_session(&st, &headers).await?.is_some() {
         return Ok(Redirect::to(auth::safe_next(&q.next)).into_response());
     }
-    Ok(pages::login(st.sso_label(), None, "", &q.next).into_response())
+    Ok(pages::login(st.sso_label(), st.cfg.registration.is_some(), None, "", &q.next).into_response())
 }
 
 #[derive(Deserialize)]
@@ -559,10 +574,10 @@ struct LoginForm {
     next: String,
 }
 
-async fn login(State(st): State<AppState>, Form(f): Form<LoginForm>) -> WebResult {
+async fn login(State(st): State<AppState>, from: ClientAddr, Form(f): Form<LoginForm>) -> WebResult {
     let email = f.email.trim().to_lowercase();
     let refuse =
-        |status: StatusCode, message: &str| (status, pages::login(st.sso_label(), Some(message), &email, &f.next)).into_response();
+        |status: StatusCode, message: &str| (status, pages::login(st.sso_label(), st.cfg.registration.is_some(), Some(message), &email, &f.next)).into_response();
     if st.limiter.blocked(&email) {
         return Ok(refuse(StatusCode::TOO_MANY_REQUESTS, "Too many failed attempts: try again in a few minutes."));
     }
@@ -574,11 +589,15 @@ async fn login(State(st): State<AppState>, Form(f): Form<LoginForm>) -> WebResul
         tracing::info!("failed sign-in for {email}");
         return Ok(refuse(StatusCode::UNAUTHORIZED, "Wrong email or password."));
     };
+    if let Some(reason) = &user.banned_reason {
+        return Ok(refuse(StatusCode::FORBIDDEN, &format!("This account is banned: {reason}")));
+    }
     if user.disabled {
         return Ok(refuse(StatusCode::FORBIDDEN, "This account is disabled."));
     }
     st.limiter.succeeded(&email);
     let cookie = auth::start_session(&st, user.id).await?;
+    st.records.add(from.record(user.id, "web"));
     tracing::info!("{email} signed in");
     Ok(([(header::SET_COOKIE, cookie)], Redirect::to(auth::safe_next(&f.next))).into_response())
 }
@@ -596,7 +615,7 @@ async fn sso_start(State(st): State<AppState>, Query(q): Query<NextQuery>) -> We
         Err(e) => {
             tracing::error!("single sign-on: {e:#}");
             let message = "The single sign-on provider cannot be reached. Try again later.";
-            Ok((StatusCode::BAD_GATEWAY, pages::login(st.sso_label(), Some(message), "", &q.next)).into_response())
+            Ok((StatusCode::BAD_GATEWAY, pages::login(st.sso_label(), st.cfg.registration.is_some(), Some(message), "", &q.next)).into_response())
         }
     }
 }
@@ -610,13 +629,18 @@ struct CallbackQuery {
 }
 
 /// The provider sends the browser back here with an authorization code.
-async fn sso_callback(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<CallbackQuery>) -> WebResult {
+async fn sso_callback(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    from: ClientAddr,
+    Query(q): Query<CallbackQuery>,
+) -> WebResult {
     let Some(oidc) = &st.oidc else {
         return Err(WebError::Denied(StatusCode::NOT_FOUND, "Single sign-on is not set up on this server."));
     };
     let clear = auth::cookie_header(oidc::FLOW_COOKIE, "", "/login/sso", 0, st.cfg.secure_cookies());
     let refuse = |status: StatusCode, message: &str| {
-        ([(header::SET_COOKIE, clear.clone())], (status, pages::login(st.sso_label(), Some(message), "", ""))).into_response()
+        ([(header::SET_COOKIE, clear.clone())], (status, pages::login(st.sso_label(), st.cfg.registration.is_some(), Some(message), "", ""))).into_response()
     };
     if let Some(error) = &q.error {
         let detail = q.error_description.as_deref().unwrap_or(error);
@@ -645,6 +669,7 @@ async fn sso_callback(State(st): State<AppState>, headers: HeaderMap, Query(q): 
         }
     };
     let session = auth::start_session(&st, user.id).await?;
+    st.records.add(from.record(user.id, "web"));
     tracing::info!("{} signed in with single sign-on", user.email);
     let cookies = AppendHeaders([(header::SET_COOKIE, session), (header::SET_COOKIE, clear)]);
     Ok((cookies, Redirect::to(auth::safe_next(&next))).into_response())
@@ -653,9 +678,12 @@ async fn sso_callback(State(st): State<AppState>, headers: HeaderMap, Query(q): 
 /// The account of a single sign-on identity: the one linked to it; else the one with its
 /// (verified) email, which gets linked; else a new one if the server creates them.
 async fn sso_account(st: &AppState, oidc: &Oidc, id: &Identity) -> anyhow::Result<Result<db::User, String>> {
-    let disabled = || Err("This account is disabled.".to_string());
+    let disabled = |user: &db::User| match &user.banned_reason {
+        Some(reason) => Err(format!("This account is banned: {reason}")),
+        None => Err("This account is disabled.".to_string()),
+    };
     if let Some(user) = db::user_by_subject(&st.db, &id.subject).await? {
-        return Ok(if user.disabled { disabled() } else { Ok(user) });
+        return Ok(if user.disabled { disabled(&user) } else { Ok(user) });
     }
     let Some(email) = &id.email else {
         return Ok(Err("Your single sign-on account has no verified email address to find your Kessl account \
@@ -664,7 +692,7 @@ async fn sso_account(st: &AppState, oidc: &Oidc, id: &Identity) -> anyhow::Resul
     };
     if let Some(user) = db::user_by_email(&st.db, email).await? {
         if user.disabled {
-            return Ok(disabled());
+            return Ok(disabled(&user));
         }
         if !db::link_subject(&st.db, user.id, &id.subject).await? {
             return Ok(Err(format!(
@@ -677,6 +705,9 @@ async fn sso_account(st: &AppState, oidc: &Oidc, id: &Identity) -> anyhow::Resul
     }
     if !oidc.cfg.auto_create || !oidc.cfg.domain_allowed(email) || !valid_email(email) {
         return Ok(Err(format!("There is no Kessl account for {email}. Ask an administrator to add you.")));
+    }
+    if db::email_banned(&st.db, email).await? {
+        return Ok(Err(format!("{email} cannot have an account on this server.")));
     }
     let name = id.name.clone().unwrap_or_else(|| email.split('@').next().unwrap_or_default().to_string());
     let name: String = name.trim().chars().take(100).collect();
@@ -730,6 +761,23 @@ async fn change_password(State(st): State<AppState>, session: Session, Form(f): 
     Ok(Redirect::to("/account?done=password").into_response())
 }
 
+#[derive(Deserialize)]
+struct NameChangeForm {
+    csrf: String,
+    name: String,
+}
+
+async fn change_name(State(st): State<AppState>, session: Session, Form(f): Form<NameChangeForm>) -> WebResult {
+    session.check_csrf(&f.csrf)?;
+    let name = f.name.trim();
+    if name.is_empty() || name.chars().count() > 100 {
+        let message = "The name must have 1 to 100 characters.";
+        return Ok((StatusCode::BAD_REQUEST, pages::account(&session, None, Some(message))).into_response());
+    }
+    db::set_name(&st.db, session.user.id, name).await?;
+    Ok(Redirect::to("/account?done=name").into_response())
+}
+
 async fn signout_others(State(st): State<AppState>, session: Session, Form(f): Form<CsrfForm>) -> WebResult {
     session.check_csrf(&f.csrf)?;
     db::delete_user_sessions(&st.db, session.user.id, Some(&session.token_hash)).await?;
@@ -737,9 +785,36 @@ async fn signout_others(State(st): State<AppState>, session: Session, Form(f): F
 }
 
 async fn users(State(st): State<AppState>, Admin(session): Admin, Query(done): Query<Done>) -> WebResult {
+    render_users(&st, &session, done.message(), None, StatusCode::OK).await
+}
+
+/// The users page, with a message.
+pub(crate) async fn render_users(
+    st: &AppState,
+    session: &Session,
+    ok: Option<&str>,
+    error: Option<&str>,
+    status: StatusCode,
+) -> WebResult {
+    render_users_with(st, session, ok, error, status, &NewUserValues::default()).await
+}
+
+async fn render_users_with(
+    st: &AppState,
+    session: &Session,
+    ok: Option<&str>,
+    error: Option<&str>,
+    status: StatusCode,
+    form: &NewUserValues<'_>,
+) -> WebResult {
     let users = db::list_users(&st.db).await?;
-    let sso = st.oidc.is_some();
-    Ok(pages::users(&session, &users, done.message(), None, &NewUserValues::default(), sso).into_response())
+    let waiting = db::waiting_registrations(&st.db).await?;
+    let extra = UsersExtra {
+        waiting: &waiting,
+        banned_addresses: db::banned_email_count(&st.db).await?,
+        sso: st.oidc.is_some(),
+    };
+    Ok((status, pages::users(session, &users, ok, error, form, &extra)).into_response())
 }
 
 #[derive(Deserialize)]
@@ -783,7 +858,7 @@ struct NewUserForm {
     admin: Option<String>,
 }
 
-fn valid_email(email: &str) -> bool {
+pub(crate) fn valid_email(email: &str) -> bool {
     let Some((local, domain)) = email.split_once('@') else { return false };
     !local.is_empty() && !domain.is_empty() && email.len() <= 254 && !email.chars().any(char::is_whitespace)
 }
@@ -804,6 +879,8 @@ async fn create_user(State(st): State<AppState>, Admin(session): Admin, Form(f):
         Some("A password is needed (single sign-on is not set up).")
     } else if !f.password.is_empty() && f.password.chars().count() < MIN_PASSWORD {
         Some("The password needs at least 8 characters.")
+    } else if db::email_banned(&st.db, &email).await? {
+        Some("This address is banned: lift its ban first (below the list).")
     } else {
         None
     };
@@ -823,12 +900,18 @@ async fn create_user(State(st): State<AppState>, Admin(session): Admin, Form(f):
         }
     }
     let message = problem.unwrap_or("A user with this email already exists.");
-    let users = db::list_users(&st.db).await?;
-    let page = pages::users(&session, &users, None, Some(message), &values, st.oidc.is_some());
-    Ok((StatusCode::BAD_REQUEST, page).into_response())
+    render_users_with(&st, &session, None, Some(message), StatusCode::BAD_REQUEST, &values).await
 }
 
-async fn load_user(st: &AppState, id: i64) -> Result<db::User, WebError> {
+/// The server's name in mails: the host of its public URL.
+pub(crate) fn server_name(st: &AppState) -> String {
+    url::Url::parse(&st.cfg.public_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_else(|| st.cfg.public_url.clone())
+}
+
+pub(crate) async fn load_user(st: &AppState, id: i64) -> Result<db::User, WebError> {
     db::user_by_id(&st.db, id).await?.ok_or(WebError::Denied(StatusCode::NOT_FOUND, "There is no such user."))
 }
 
@@ -858,7 +941,8 @@ async fn update_user(
 ) -> WebResult {
     session.check_csrf(&f.csrf)?;
     let user = load_user(&st, id).await?;
-    let (admin, disabled) = (f.admin.is_some(), f.disabled.is_some());
+    // a ban is lifted on its own, below
+    let (admin, disabled) = (f.admin.is_some(), f.disabled.is_some() || user.banned_reason.is_some());
     let name = f.name.trim();
     let problem = if user.id == session.user.id && (!admin || disabled) {
         Some("You cannot remove your own administrator rights or disable yourself.")
@@ -877,6 +961,52 @@ async fn update_user(
     }
     tracing::info!("{} updated user {} (admin {admin}, disabled {disabled})", session.user.email, user.email);
     Ok(Redirect::to(&format!("/admin/users/{id}?done=saved")).into_response())
+}
+
+#[derive(Deserialize)]
+struct LimitsForm {
+    csrf: String,
+    #[serde(default)]
+    computers: String,
+    #[serde(default)]
+    relayed: String,
+    #[serde(default)]
+    relay_mbps: String,
+}
+
+/// A limit from a form: empty for unlimited, or a whole number from 0.
+fn form_limit(value: &str) -> Result<Option<i32>, ()> {
+    match value.trim() {
+        "" => Ok(None),
+        n => n.parse::<u16>().map(|n| Some(n.into())).map_err(|_| ()),
+    }
+}
+
+/// A bitrate from a form, Mbit/s, in kbit/s: empty for unlimited.
+fn form_kbps(value: &str) -> Result<Option<i32>, ()> {
+    match value.trim() {
+        "" => Ok(None),
+        n => match n.replace(',', ".").parse::<f64>() {
+            Ok(mbps) if (0.5..=100_000.0).contains(&mbps) => Ok(Some((mbps * 1000.0).round() as i32)),
+            _ => Err(()),
+        },
+    }
+}
+
+async fn set_limits(State(st): State<AppState>, Admin(session): Admin, Path(id): Path<i64>, Form(f): Form<LimitsForm>) -> WebResult {
+    session.check_csrf(&f.csrf)?;
+    let user = load_user(&st, id).await?;
+    let limits = match (form_limit(&f.computers), form_limit(&f.relayed), form_kbps(&f.relay_mbps)) {
+        (Ok(computers), Ok(relayed), Ok(relay_kbps)) => db::Limits { computers, relayed, relay_kbps },
+        _ => {
+            let message = "Limits are whole numbers (0 or more), the bitrate 0.5 Mbit/s or more; empty for unlimited.";
+            return Ok((StatusCode::BAD_REQUEST, pages::user(&session, &user, None, Some(message))).into_response());
+        }
+    };
+    db::set_limits(&st.db, id, limits).await?;
+    st.rdv.update_limits(id, limits);
+    tracing::info!("{} set the limits of {} to {limits:?}", session.user.email, user.email);
+    Ok(Redirect::to(&format!("/admin/users/{id}?done=limits")).into_response())
 }
 
 #[derive(Deserialize)]
@@ -929,7 +1059,7 @@ async fn delete_user(
     if let Some(message) = problem {
         return Ok((StatusCode::BAD_REQUEST, pages::user(&session, &user, None, Some(message))).into_response());
     }
-    db::delete_user(&st.db, id).await?;
+    db::close_account(&st.db, id, st.cfg.legal_records).await?;
     st.rdv.kick(None, Some(id));
     tracing::info!("{} deleted user {}", session.user.email, user.email);
     Ok(Redirect::to("/admin/users?done=deleted").into_response())

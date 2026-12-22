@@ -17,9 +17,41 @@ pub struct User {
     pub disabled: bool,
     pub created_at: DateTime<Utc>,
     pub last_login_at: Option<DateTime<Utc>>,
+    pub max_computers: Option<i32>,
+    pub max_relayed: Option<i32>,
+    pub max_relay_kbps: Option<i32>,
+    /// Created through the registration page.
+    pub self_registered: bool,
+    /// Banned (and disabled): why, as its owner is told.
+    pub banned_reason: Option<String>,
+    pub banned_at: Option<DateTime<Utc>>,
 }
 
-const USER: &str = "id, email, name, password_hash, oidc_subject, is_admin, disabled, created_at, last_login_at";
+impl User {
+    pub fn limits(&self) -> Limits {
+        Limits { computers: self.max_computers, relayed: self.max_relayed, relay_kbps: self.max_relay_kbps }
+    }
+}
+
+/// What an account may use of the server; None: unlimited.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Limits {
+    /// Computers shared at the same time.
+    pub computers: Option<i32>,
+    /// Relayed connections at the same time, to or from the account's computers.
+    pub relayed: Option<i32>,
+    /// Bitrate of a relayed connection, kbit/s.
+    pub relay_kbps: Option<i32>,
+}
+
+impl Limits {
+    pub fn any(&self) -> bool {
+        *self != Self::default()
+    }
+}
+
+const USER: &str = "id, email, name, password_hash, oidc_subject, is_admin, disabled, created_at, last_login_at, \
+                    max_computers, max_relayed, max_relay_kbps, self_registered, banned_reason, banned_at";
 
 /// Connects, waiting up to a minute for the database to come up (containers start together).
 pub async fn connect(url: &str) -> Result<PgPool> {
@@ -113,6 +145,12 @@ pub async fn create_sso_user(pool: &PgPool, email: &str, name: &str, subject: &s
         .await
 }
 
+/// A person changes their own name.
+pub async fn set_name(pool: &PgPool, id: i64, name: &str) -> Result<()> {
+    sqlx::query("UPDATE users SET name = $2 WHERE id = $1").bind(id).bind(name).execute(pool).await?;
+    Ok(())
+}
+
 pub async fn update_user(pool: &PgPool, id: i64, name: &str, is_admin: bool, disabled: bool) -> Result<()> {
     sqlx::query("UPDATE users SET name = $2, is_admin = $3, disabled = $4 WHERE id = $1")
         .bind(id)
@@ -124,14 +162,420 @@ pub async fn update_user(pool: &PgPool, id: i64, name: &str, is_admin: bool, dis
     Ok(())
 }
 
+pub async fn set_limits(pool: &PgPool, id: i64, limits: Limits) -> Result<()> {
+    sqlx::query("UPDATE users SET max_computers = $2, max_relayed = $3, max_relay_kbps = $4 WHERE id = $1")
+        .bind(id)
+        .bind(limits.computers)
+        .bind(limits.relayed)
+        .bind(limits.relay_kbps)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+// --- registrations (self-registered accounts, until their email is confirmed) ---
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct Registration {
+    pub id: i64,
+    pub email: String,
+    pub name: String,
+    pub password_hash: String,
+    /// The address was confirmed: the request waits for an administrator.
+    pub confirmed_at: Option<DateTime<Utc>>,
+    /// Where it was confirmed from (`KESSL_LEGAL_RECORDS`), for the record of the account's creation.
+    pub confirmed_from: Option<String>,
+}
+
+const REGISTRATION: &str = "id, email, name, password_hash, confirmed_at, confirmed_from";
+
+pub async fn create_registration(
+    pool: &PgPool,
+    token_hash: &[u8],
+    email: &str,
+    name: &str,
+    password_hash: &str,
+    expires_at: DateTime<Utc>,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO registrations (token_hash, email, name, password_hash, expires_at) VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(token_hash)
+    .bind(email)
+    .bind(name)
+    .bind(password_hash)
+    .bind(expires_at)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// A registration whose link is still valid (confirmed or not).
+pub async fn registration(pool: &PgPool, token_hash: &[u8]) -> Result<Option<Registration>> {
+    Ok(sqlx::query_as(&format!(
+        "SELECT {REGISTRATION} FROM registrations WHERE token_hash = $1 AND expires_at > now()"
+    ))
+    .bind(token_hash)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// Marks a registration's address confirmed: it now waits for an administrator, until
+/// `expires_at`. None: the link is unknown, expired or confirmed already.
+pub async fn confirm_registration(
+    pool: &PgPool,
+    token_hash: &[u8],
+    expires_at: DateTime<Utc>,
+    from: Option<&str>,
+) -> Result<Option<Registration>> {
+    Ok(sqlx::query_as(&format!(
+        "UPDATE registrations SET confirmed_at = now(), expires_at = $2, confirmed_from = $3 \
+         WHERE token_hash = $1 AND expires_at > now() AND confirmed_at IS NULL RETURNING {REGISTRATION}"
+    ))
+    .bind(token_hash)
+    .bind(expires_at)
+    .bind(from)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// Requests waiting for an administrator, oldest first.
+pub async fn waiting_registrations(pool: &PgPool) -> Result<Vec<Registration>> {
+    Ok(sqlx::query_as(&format!(
+        "SELECT {REGISTRATION} FROM registrations WHERE confirmed_at IS NOT NULL AND expires_at > now() \
+         ORDER BY confirmed_at"
+    ))
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Whether a request from this address waits for an administrator.
+pub async fn registration_waiting(pool: &PgPool, email: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM registrations WHERE email = $1 AND confirmed_at IS NOT NULL AND expires_at > now())",
+    )
+    .bind(email)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Drops a request an administrator refused.
+pub async fn refuse_registration(pool: &PgPool, id: i64) -> Result<Option<Registration>> {
+    Ok(sqlx::query_as(&format!(
+        "DELETE FROM registrations WHERE id = $1 AND confirmed_at IS NOT NULL RETURNING {REGISTRATION}"
+    ))
+    .bind(id)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// Which registration becomes an account.
+#[derive(Debug, Clone, Copy)]
+pub enum Completing<'a> {
+    /// Its link was followed (registration without approval).
+    Link(&'a [u8]),
+    /// An administrator approved the request.
+    Approved(i64),
+}
+
+/// Creates the account of a registration, with `limits`; its email's other registrations go
+/// too. None: the link is unknown or expired, or the request is no longer waiting. Err
+/// (duplicate): the email has an account already.
+pub async fn complete_registration(
+    pool: &PgPool,
+    which: Completing<'_>,
+    limits: Limits,
+) -> Result<Option<(i64, Registration)>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let found: Option<Registration> = match which {
+        Completing::Link(token_hash) => {
+            sqlx::query_as(&format!(
+                "DELETE FROM registrations WHERE token_hash = $1 AND expires_at > now() AND confirmed_at IS NULL \
+                 RETURNING {REGISTRATION}"
+            ))
+            .bind(token_hash)
+            .fetch_optional(&mut *tx)
+            .await?
+        }
+        Completing::Approved(id) => {
+            sqlx::query_as(&format!(
+                "DELETE FROM registrations WHERE id = $1 AND expires_at > now() AND confirmed_at IS NOT NULL \
+                 RETURNING {REGISTRATION}"
+            ))
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+        }
+    };
+    let Some(r) = found else { return Ok(None) };
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (email, name, password_hash, max_computers, max_relayed, max_relay_kbps, self_registered) \
+         VALUES ($1, $2, $3, $4, $5, $6, true) RETURNING id",
+    )
+    .bind(&r.email)
+    .bind(&r.name)
+    .bind(&r.password_hash)
+    .bind(limits.computers)
+    .bind(limits.relayed)
+    .bind(limits.relay_kbps)
+    .fetch_one(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM registrations WHERE email = $1").bind(&r.email).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(Some((id, r)))
+}
+
 pub async fn set_password(pool: &PgPool, id: i64, hash: &str) -> Result<()> {
     sqlx::query("UPDATE users SET password_hash = $2 WHERE id = $1").bind(id).bind(hash).execute(pool).await?;
     Ok(())
 }
 
+#[cfg(test)]
 pub async fn delete_user(pool: &PgPool, id: i64) -> Result<()> {
-    sqlx::query("DELETE FROM users WHERE id = $1").bind(id).execute(pool).await?;
+    close_account(pool, id, false).await
+}
+
+/// Deletes an account and everything it owns. With `archive` (`KESSL_LEGAL_RECORDS`), its
+/// address and name stay in `closed_accounts`, for the time the law requires.
+pub async fn close_account(pool: &PgPool, id: i64, archive: bool) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    if archive {
+        sqlx::query(
+            "INSERT INTO closed_accounts (user_id, email, name, created_at) \
+             SELECT id, email, name, created_at FROM users WHERE id = $1 ON CONFLICT (user_id) DO NOTHING",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    sqlx::query("DELETE FROM users WHERE id = $1").bind(id).execute(&mut *tx).await?;
+    tx.commit().await?;
     Ok(())
+}
+
+/// Administrators who can be reached (not disabled).
+pub async fn admin_emails(pool: &PgPool) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar("SELECT email FROM users WHERE is_admin AND NOT disabled ORDER BY id").fetch_all(pool).await?)
+}
+
+/// How many administrators can sign in.
+pub async fn enabled_admin_count(pool: &PgPool) -> Result<i64> {
+    Ok(sqlx::query_scalar("SELECT count(*) FROM users WHERE is_admin AND NOT disabled").fetch_one(pool).await?)
+}
+
+// --- bans ---
+
+/// What a banned address is kept as.
+pub fn email_hash(email: &str) -> Vec<u8> {
+    use sha2::Digest;
+    sha2::Sha256::digest(email.trim().to_lowercase().as_bytes()).to_vec()
+}
+
+/// Bans an account: disabled, signed out of every browser, its address refused from now on.
+pub async fn ban_user(pool: &PgPool, id: i64, reason: &str) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let email: Option<String> = sqlx::query_scalar(
+        "UPDATE users SET disabled = true, banned_reason = $2, banned_at = now() WHERE id = $1 RETURNING email",
+    )
+    .bind(id)
+    .bind(reason)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(email) = email {
+        sqlx::query("INSERT INTO banned_emails (email_hash) VALUES ($1) ON CONFLICT DO NOTHING")
+            .bind(email_hash(&email))
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query("DELETE FROM web_sessions WHERE user_id = $1").bind(id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Lifts the ban of an account: enabled again, its address accepted.
+pub async fn unban_user(pool: &PgPool, id: i64) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let email: Option<String> = sqlx::query_scalar(
+        "UPDATE users SET disabled = false, banned_reason = NULL, banned_at = NULL WHERE id = $1 RETURNING email",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(email) = email {
+        sqlx::query("DELETE FROM banned_emails WHERE email_hash = $1").bind(email_hash(&email)).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn email_banned(pool: &PgPool, email: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM banned_emails WHERE email_hash = $1)")
+        .bind(email_hash(email))
+        .fetch_one(pool)
+        .await?)
+}
+
+/// Lifts the ban on an address (its account's too, if it still has one); false if it was not
+/// banned.
+pub async fn lift_email_ban(pool: &PgPool, email: &str) -> Result<bool> {
+    let mut tx = pool.begin().await?;
+    let lifted = sqlx::query("DELETE FROM banned_emails WHERE email_hash = $1")
+        .bind(email_hash(email))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+        > 0;
+    sqlx::query(
+        "UPDATE users SET disabled = false, banned_reason = NULL, banned_at = NULL \
+         WHERE email = $1 AND banned_reason IS NOT NULL",
+    )
+    .bind(email.trim().to_lowercase())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(lifted)
+}
+
+pub async fn banned_email_count(pool: &PgPool) -> Result<i64> {
+    Ok(sqlx::query_scalar("SELECT count(*) FROM banned_emails").fetch_one(pool).await?)
+}
+
+/// Why the owner of an app's computer is banned, if they are.
+pub async fn ban_of_token(pool: &PgPool, token_hash: &[u8]) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT u.banned_reason FROM computers c JOIN users u ON u.id = c.user_id \
+         WHERE c.token_hash = $1 AND u.banned_reason IS NOT NULL",
+    )
+    .bind(token_hash)
+    .fetch_optional(pool)
+    .await?)
+}
+
+// --- legal records (KESSL_LEGAL_RECORDS) ---
+
+/// Something someone did on the server, kept a year.
+#[derive(Debug, Clone)]
+pub struct ConnectionRecord {
+    pub user_id: i64,
+    /// registered, web, app, connection
+    pub event: &'static str,
+    /// Where from: IP address and port when known.
+    pub address: String,
+    /// The computer (app, connection).
+    pub device: Option<String>,
+    /// connection: the computer asked for, and its owner.
+    pub peer_user_id: Option<i64>,
+    pub peer_device: Option<String>,
+    /// When, if not now.
+    pub at: Option<DateTime<Utc>>,
+}
+
+pub async fn record_connection(pool: &PgPool, r: &ConnectionRecord) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO connection_records (user_id, event, address, device, peer_user_id, peer_device, at) \
+         VALUES ($1, $2, $3, $4, $5, $6, coalesce($7, now()))",
+    )
+    .bind(r.user_id)
+    .bind(r.event)
+    .bind(&r.address)
+    .bind(&r.device)
+    .bind(r.peer_user_id)
+    .bind(&r.peer_device)
+    .bind(r.at)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+// --- unused accounts ---
+
+/// Self-registered accounts unused this long are deleted…
+pub const INACTIVE_DAYS: i32 = 730;
+/// …once their owner was told, this long before.
+pub const INACTIVE_NOTICE_DAYS: i32 = 30;
+
+/// When an account was last used: signed in on the web, or one of its apps connected.
+const LAST_ACTIVE: &str =
+    "GREATEST(u.created_at, u.last_login_at, (SELECT max(c.last_seen_at) FROM computers c WHERE c.user_id = u.id))";
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct Inactive {
+    pub id: i64,
+    pub email: String,
+    pub name: String,
+    pub last_active: DateTime<Utc>,
+    pub banned: bool,
+}
+
+/// Self-registered accounts to warn of their deletion (but those of `online` users).
+pub async fn inactive_to_warn(pool: &PgPool, online: &[i64]) -> Result<Vec<Inactive>> {
+    Ok(sqlx::query_as(&format!(
+        "SELECT u.id, u.email, u.name, {LAST_ACTIVE} AS last_active, u.banned_reason IS NOT NULL AS banned \
+         FROM users u WHERE u.self_registered AND NOT (u.id = ANY($1)) \
+         AND {LAST_ACTIVE} < now() - make_interval(days => $2) \
+         AND (u.inactivity_warned_at IS NULL OR u.inactivity_warned_at < {LAST_ACTIVE})"
+    ))
+    .bind(online)
+    .bind(INACTIVE_DAYS - INACTIVE_NOTICE_DAYS)
+    .fetch_all(pool)
+    .await?)
+}
+
+pub async fn mark_inactivity_warned(pool: &PgPool, id: i64) -> Result<()> {
+    sqlx::query("UPDATE users SET inactivity_warned_at = now() WHERE id = $1").bind(id).execute(pool).await?;
+    Ok(())
+}
+
+/// Self-registered accounts warned long enough ago and unused since (but those of `online`).
+pub async fn inactive_to_delete(pool: &PgPool, online: &[i64]) -> Result<Vec<Inactive>> {
+    Ok(sqlx::query_as(&format!(
+        "SELECT u.id, u.email, u.name, {LAST_ACTIVE} AS last_active, u.banned_reason IS NOT NULL AS banned \
+         FROM users u WHERE u.self_registered AND NOT (u.id = ANY($1)) \
+         AND u.inactivity_warned_at < now() - make_interval(days => $2) \
+         AND {LAST_ACTIVE} < u.inactivity_warned_at"
+    ))
+    .bind(online)
+    .bind(INACTIVE_NOTICE_DAYS)
+    .fetch_all(pool)
+    .await?)
+}
+
+// --- what the server holds about someone (right of access) ---
+
+/// Everything the server keeps about an account, for its owner.
+pub async fn export_user(pool: &PgPool, id: i64) -> Result<serde_json::Value> {
+    Ok(sqlx::query_scalar(
+        "SELECT jsonb_build_object( \
+           'account', (SELECT jsonb_build_object('email', email, 'name', name, 'created_at', created_at, \
+               'last_sign_in', last_login_at, 'administrator', is_admin, 'has_password', password_hash IS NOT NULL, \
+               'single_sign_on', oidc_subject IS NOT NULL, 'registered_by_themselves', self_registered, \
+               'limits', jsonb_build_object('computers_shared', max_computers, 'relayed_connections', max_relayed, \
+                   'relay_kbps', max_relay_kbps)) \
+             FROM users WHERE id = $1), \
+           'computers', (SELECT coalesce(jsonb_agg(jsonb_build_object('name', name, 'signed_in_at', created_at, \
+               'last_seen_at', last_seen_at, 'can_be_connected_to', can_host) ORDER BY created_at), '[]') \
+             FROM computers WHERE user_id = $1), \
+           'organisations', (SELECT coalesce(jsonb_agg(jsonb_build_object('name', o.name, 'role', m.role, \
+               'since', m.added_at) ORDER BY m.added_at), '[]') \
+             FROM organisation_members m JOIN organisations o ON o.id = m.organisation_id WHERE m.user_id = $1), \
+           'browsers_signed_in', (SELECT coalesce(jsonb_agg(jsonb_build_object('signed_in_at', created_at, \
+               'expires_at', expires_at) ORDER BY created_at), '[]') FROM web_sessions WHERE user_id = $1), \
+           'connections_made', (SELECT coalesce(jsonb_agg(to_jsonb(a) - 'id' - 'user_id' - 'guest_computer_id' \
+               - 'host_computer_id' ORDER BY a.started_at), '[]') FROM connection_attempts a WHERE a.user_id = $1), \
+           'connections_to_your_computers', (SELECT coalesce(jsonb_agg(jsonb_build_object('started_at', a.started_at, \
+               'from', a.guest_name, 'to', a.host_name, 'your_public_address', a.host_public, \
+               'your_addresses', a.host_candidates, 'outcome', a.outcome) ORDER BY a.started_at), '[]') \
+             FROM connection_attempts a JOIN computers c ON c.id = a.host_computer_id \
+             WHERE c.user_id = $1 AND a.user_id <> $1), \
+           'sessions', (SELECT coalesce(jsonb_agg(to_jsonb(r) - 'id' - 'user_id' - 'guest_computer_id' \
+               - 'host_computer_id' ORDER BY r.started_at), '[]') FROM session_reports r WHERE r.user_id = $1), \
+           'connection_records', (SELECT coalesce(jsonb_agg(jsonb_build_object('at', at, 'event', event, \
+               'address', address, 'computer', device, 'computer_asked_for', peer_device) ORDER BY at), '[]') \
+             FROM connection_records WHERE user_id = $1))",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await?)
 }
 
 pub async fn touch_login(pool: &PgPool, id: i64) -> Result<()> {
@@ -198,6 +642,7 @@ pub const SESSIONS_KEPT_DAYS: i32 = 90;
 pub async fn purge_expired(pool: &PgPool) -> Result<u64> {
     let sessions = sqlx::query("DELETE FROM web_sessions WHERE expires_at <= now()").execute(pool).await?;
     let logins = sqlx::query("DELETE FROM device_logins WHERE expires_at <= now()").execute(pool).await?;
+    let registrations = sqlx::query("DELETE FROM registrations WHERE expires_at <= now()").execute(pool).await?;
     let attempts = sqlx::query("DELETE FROM connection_attempts WHERE started_at < now() - make_interval(days => $1)")
         .bind(ATTEMPTS_KEPT_DAYS)
         .execute(pool)
@@ -206,7 +651,23 @@ pub async fn purge_expired(pool: &PgPool) -> Result<u64> {
         .bind(SESSIONS_KEPT_DAYS)
         .execute(pool)
         .await?;
-    Ok(sessions.rows_affected() + logins.rows_affected() + attempts.rows_affected() + reports.rows_affected())
+    // the legal records: what the law requires, no longer
+    let records = sqlx::query("DELETE FROM connection_records WHERE at < now() - interval '1 year'").execute(pool).await?;
+    let names = sqlx::query(
+        "UPDATE closed_accounts SET name = NULL WHERE name IS NOT NULL AND closed_at < now() - interval '1 year'",
+    )
+    .execute(pool)
+    .await?;
+    let closed =
+        sqlx::query("DELETE FROM closed_accounts WHERE closed_at < now() - interval '5 years'").execute(pool).await?;
+    Ok(sessions.rows_affected()
+        + logins.rows_affected()
+        + registrations.rows_affected()
+        + attempts.rows_affected()
+        + reports.rows_affected()
+        + records.rows_affected()
+        + names.rows_affected()
+        + closed.rows_affected())
 }
 
 // --- computers (signed-in apps) ---
@@ -1094,6 +1555,213 @@ mod tests {
     use super::*;
     use kessl_proto::media::VideoCodec;
     use kessl_proto::server::{QualityPoint, SessionReport, StreamQuality, Summary};
+
+    #[tokio::test]
+    #[ignore = "needs DATABASE_URL"]
+    async fn registrations_and_limits() {
+        let db = connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL")).await.unwrap();
+        migrate(&db).await.unwrap();
+        let tag = crate::auth::random_token()[..8].to_lowercase();
+        let email = format!("register-{tag}@test.invalid");
+        let token = |n: &str| crate::auth::token_hash(&format!("{n}-{tag}"));
+        let soon = Utc::now() + chrono::Duration::hours(1);
+        let limits = Limits { computers: Some(1), relayed: Some(1), relay_kbps: Some(10_000) };
+        // two links to one address, and an expired one
+        create_registration(&db, &token("a"), &email, "Reg", "hash-a", soon).await.unwrap();
+        create_registration(&db, &token("b"), &email, "Reg", "hash-b", soon).await.unwrap();
+        create_registration(&db, &token("old"), &email, "Reg", "hash-old", Utc::now() - chrono::Duration::seconds(1))
+            .await
+            .unwrap();
+        assert!(registration(&db, &token("old")).await.unwrap().is_none(), "expired");
+        assert_eq!(registration(&db, &token("a")).await.unwrap().unwrap().email, email);
+        assert!(complete_registration(&db, Completing::Link(&token("old")), limits).await.unwrap().is_none());
+        assert!(complete_registration(&db, Completing::Link(&token("unknown")), limits).await.unwrap().is_none());
+
+        let (id, created) = complete_registration(&db, Completing::Link(&token("a")), limits).await.unwrap().unwrap();
+        assert_eq!(created.email, email);
+        let user = user_by_id(&db, id).await.unwrap().unwrap();
+        assert_eq!(user.limits(), limits);
+        assert!(user.self_registered && !user.is_admin);
+        assert_eq!(user.password_hash.as_deref(), Some("hash-a"));
+        assert!(complete_registration(&db, Completing::Link(&token("b")), limits).await.unwrap().is_none(), "the address's other links go");
+        assert!(registration(&db, &token("b")).await.unwrap().is_none());
+
+        // a link to an address that has an account meanwhile
+        create_registration(&db, &token("c"), &email, "Reg", "hash-c", soon).await.unwrap();
+        let err = complete_registration(&db, Completing::Link(&token("c")), limits).await.unwrap_err();
+        assert!(is_duplicate(&err));
+        assert!(registration(&db, &token("c")).await.unwrap().is_some(), "rolled back");
+
+        set_limits(&db, id, Limits { relayed: Some(3), ..Limits::default() }).await.unwrap();
+        let user = user_by_id(&db, id).await.unwrap().unwrap();
+        assert_eq!(user.limits(), Limits { relayed: Some(3), ..Limits::default() });
+        set_limits(&db, id, Limits::default()).await.unwrap();
+        assert!(!user_by_id(&db, id).await.unwrap().unwrap().limits().any());
+        // accounts made otherwise are unlimited
+        let other = create_user(&db, &format!("other-{email}"), "Other", None, false).await.unwrap();
+        let other_user = user_by_id(&db, other).await.unwrap().unwrap();
+        assert!(!other_user.limits().any() && !other_user.self_registered);
+
+        sqlx::query("DELETE FROM registrations WHERE email = $1").bind(&email).execute(&db).await.unwrap();
+        delete_user(&db, id).await.unwrap();
+        delete_user(&db, other).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "needs DATABASE_URL"]
+    async fn moderation_and_privacy() {
+        let db = connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL")).await.unwrap();
+        migrate(&db).await.unwrap();
+        let tag = crate::auth::random_token()[..8].to_lowercase();
+        let email = format!("Mod-{tag}@test.invalid");
+        let lower = email.to_lowercase();
+        let token = |n: &str| crate::auth::token_hash(&format!("{n}-{tag}"));
+        let limits = Limits { computers: Some(1), ..Limits::default() };
+
+        // approval: confirmed, waiting, approved
+        let soon = Utc::now() + chrono::Duration::hours(1);
+        create_registration(&db, &token("a"), &lower, "Mod", "hash", soon).await.unwrap();
+        assert!(!registration_waiting(&db, &lower).await.unwrap());
+        assert!(complete_registration(&db, Completing::Approved(i64::MAX), limits).await.unwrap().is_none());
+        let later = Utc::now() + chrono::Duration::days(30);
+        let r = confirm_registration(&db, &token("a"), later, Some("198.51.100.1")).await.unwrap().unwrap();
+        assert!(confirm_registration(&db, &token("a"), later, None).await.unwrap().is_none(), "once");
+        assert!(registration_waiting(&db, &lower).await.unwrap());
+        assert!(waiting_registrations(&db).await.unwrap().iter().any(|w| w.id == r.id));
+        assert!(
+            complete_registration(&db, Completing::Link(&token("a")), limits).await.unwrap().is_none(),
+            "a confirmed request needs an administrator"
+        );
+        let (id, done) = complete_registration(&db, Completing::Approved(r.id), limits).await.unwrap().unwrap();
+        assert_eq!(done.confirmed_from.as_deref(), Some("198.51.100.1"));
+        assert!(user_by_id(&db, id).await.unwrap().unwrap().self_registered);
+        // a refused one
+        create_registration(&db, &token("b"), &format!("b-{lower}"), "B", "hash", soon).await.unwrap();
+        let rb = confirm_registration(&db, &token("b"), later, None).await.unwrap().unwrap();
+        assert_eq!(refuse_registration(&db, rb.id).await.unwrap().unwrap().email, format!("b-{lower}"));
+        assert!(refuse_registration(&db, rb.id).await.unwrap().is_none());
+
+        // bans: the account, its apps, its address (any case)
+        let computer: i64 = sqlx::query_scalar(
+            "INSERT INTO computers (user_id, machine_id, name, token_hash) VALUES ($1, 'm', 'PC', $2) RETURNING id",
+        )
+        .bind(id)
+        .bind(token("app"))
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        create_session(&db, &token("web"), id, "csrf", soon).await.unwrap();
+        ban_user(&db, id, "spam").await.unwrap();
+        let banned = user_by_id(&db, id).await.unwrap().unwrap();
+        assert!(banned.disabled && banned.banned_reason.as_deref() == Some("spam") && banned.banned_at.is_some());
+        assert!(email_banned(&db, &email).await.unwrap() && email_banned(&db, &lower).await.unwrap());
+        assert_eq!(ban_of_token(&db, &token("app")).await.unwrap().as_deref(), Some("spam"));
+        assert!(session_user(&db, &token("web")).await.unwrap().is_none(), "signed out");
+        unban_user(&db, id).await.unwrap();
+        let back = user_by_id(&db, id).await.unwrap().unwrap();
+        assert!(!back.disabled && back.banned_reason.is_none());
+        assert!(!email_banned(&db, &lower).await.unwrap());
+        assert!(ban_of_token(&db, &token("app")).await.unwrap().is_none());
+
+        // records, the export, closing with the archive
+        let record = |event: &'static str, at: Option<DateTime<Utc>>| ConnectionRecord {
+            user_id: id,
+            event,
+            address: "198.51.100.1:5000".into(),
+            device: Some("PC".into()),
+            peer_user_id: None,
+            peer_device: None,
+            at,
+        };
+        record_connection(&db, &record("app", None)).await.unwrap();
+        record_connection(&db, &record("web", Some(Utc::now() - chrono::Duration::days(400)))).await.unwrap();
+        let data = export_user(&db, id).await.unwrap();
+        assert_eq!(data["account"]["email"], lower);
+        assert_eq!(data["computers"][0]["name"], "PC");
+        assert_eq!(data["connection_records"].as_array().unwrap().len(), 2);
+        assert!(data["account"].get("password_hash").is_none());
+
+        ban_user(&db, id, "again").await.unwrap();
+        close_account(&db, id, true).await.unwrap();
+        assert!(user_by_id(&db, id).await.unwrap().is_none());
+        assert!(email_banned(&db, &lower).await.unwrap(), "the ban outlives the account");
+        let (archived, name): (String, Option<String>) =
+            sqlx::query_as("SELECT email, name FROM closed_accounts WHERE user_id = $1").bind(id).fetch_one(&db).await.unwrap();
+        assert_eq!((archived.as_str(), name.as_deref()), (lower.as_str(), Some("Mod")));
+        let kept = |db: &PgPool| {
+            let db = db.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM connection_records WHERE user_id = $1")
+                    .bind(id)
+                    .fetch_one(&db)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(kept(&db).await, 2, "the records outlive the account");
+        // a year on: the old record and the name go; five years on, the address
+        sqlx::query("UPDATE closed_accounts SET closed_at = now() - interval '400 days' WHERE user_id = $1")
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+        purge_expired(&db).await.unwrap();
+        assert_eq!(kept(&db).await, 1);
+        let name: Option<String> =
+            sqlx::query_scalar("SELECT name FROM closed_accounts WHERE user_id = $1").bind(id).fetch_one(&db).await.unwrap();
+        assert!(name.is_none());
+        sqlx::query("UPDATE closed_accounts SET closed_at = now() - interval '6 years' WHERE user_id = $1")
+            .bind(id)
+            .execute(&db)
+            .await
+            .unwrap();
+        purge_expired(&db).await.unwrap();
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM closed_accounts WHERE user_id = $1")
+            .bind(id)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(left, 0);
+        assert!(lift_email_ban(&db, &email).await.unwrap() && !lift_email_ban(&db, &email).await.unwrap());
+        let _ = computer;
+
+        // unused accounts: warned at 700 days, deleted 30 days after, unless used meanwhile
+        create_registration(&db, &token("old"), &format!("old-{lower}"), "Old", "hash", soon).await.unwrap();
+        let (old, _) = complete_registration(&db, Completing::Link(&token("old")), limits).await.unwrap().unwrap();
+        let warn = |online: Vec<i64>| {
+            let db = db.clone();
+            async move { inactive_to_warn(&db, &online).await.unwrap().iter().any(|u| u.id == old) }
+        };
+        let delete = |online: Vec<i64>| {
+            let db = db.clone();
+            async move { inactive_to_delete(&db, &online).await.unwrap().iter().any(|u| u.id == old) }
+        };
+        assert!(!warn(vec![]).await, "new");
+        sqlx::query("UPDATE users SET created_at = now() - interval '710 days' WHERE id = $1").bind(old).execute(&db).await.unwrap();
+        assert!(warn(vec![]).await && !warn(vec![old]).await, "unless online");
+        mark_inactivity_warned(&db, old).await.unwrap();
+        assert!(!warn(vec![]).await && !delete(vec![]).await, "warned, not yet due");
+        sqlx::query("UPDATE users SET inactivity_warned_at = now() - interval '31 days' WHERE id = $1")
+            .bind(old)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(delete(vec![]).await && !delete(vec![old]).await);
+        touch_login(&db, old).await.unwrap();
+        assert!(!delete(vec![]).await && !warn(vec![]).await, "used since the warning");
+        // admin-made accounts are left alone
+        let admin_made = create_user(&db, &format!("admin-made-{lower}"), "A", None, false).await.unwrap();
+        sqlx::query("UPDATE users SET created_at = now() - interval '900 days' WHERE id = $1")
+            .bind(admin_made)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(!inactive_to_warn(&db, &[]).await.unwrap().iter().any(|u| u.id == admin_made));
+
+        delete_user(&db, old).await.unwrap();
+        delete_user(&db, admin_made).await.unwrap();
+        sqlx::query("DELETE FROM connection_records WHERE user_id = $1").bind(id).execute(&db).await.unwrap();
+    }
 
     /// Against a database (migrated; the test's rows removed):
     /// `DATABASE_URL=postgres://… cargo test -p kessl-server -- --ignored`
