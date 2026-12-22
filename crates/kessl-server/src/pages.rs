@@ -6,7 +6,7 @@ use crate::db::{
     Role, SessionReportRow, SessionStats, SharedComputer, User,
 };
 use crate::config;
-use crate::downloads::Download;
+use crate::downloads;
 use kessl_proto::server::{QualityPoint, SessionReport, Summary};
 use chrono::{DateTime, Utc};
 use maud::{DOCTYPE, Markup, html};
@@ -114,7 +114,7 @@ fn sign_in_methods(u: &User) -> &'static str {
 
 /// Where an old web link to a share link through this server leads: links through a server
 /// are no longer accepted; how to connect instead, and the app.
-pub fn join(downloads: &[Download]) -> Markup {
+pub fn join() -> Markup {
     page(
         "Link no longer accepted",
         None,
@@ -123,12 +123,7 @@ pub fn join(downloads: &[Download]) -> Markup {
                 h1 { "This link no longer works" }
                 p { "To keep computers safe, Kessl no longer lets anyone holding a link connect through this server. Only accounts do." }
                 p.muted { "If this is your computer: sign Kessl in to this server with your account, on both computers. Otherwise, ask the computer's owner how they want to let you in." }
-                @for d in downloads {
-                    div.download {
-                        a.button href=(d.url()) { "Download " (d.name) }
-                        span.muted { (megabytes(d.content.len() as i64)) }
-                    }
-                }
+                a.button href=(downloads::windows()) { "Download Kessl for Windows" }
             }
         },
     )
@@ -295,37 +290,20 @@ fn ago(t: &Option<DateTime<Utc>>) -> String {
     }
 }
 
-/// The app, on the home page.
-pub struct AppDownloads<'a> {
-    pub files: &'a [Download],
-    /// The address to sign in to this server with, in the app.
-    pub server_url: &'a str,
-}
-
-fn app_downloads(s: &Session, app: &AppDownloads) -> Markup {
+/// The app, on the home page. `server_url`: the address to sign in to this server with.
+fn get_the_app(server_url: &str) -> Markup {
     html! {
-        @if !app.files.is_empty() {
-            h2 { "Get the app" }
-            div.card {
-                @for d in app.files {
-                    div.download {
-                        a.button.primary href=(d.url()) { "Download " (d.name) }
-                        span.muted { (megabytes(d.content.len() as i64)) }
-                    }
-                    p.muted.small.hash { "SHA-256 " code { (d.sha256) } }
-                }
-                p.muted {
-                    "Start " code { "kessl.exe" } ". To reach your computers from it, sign in to this server in the \
-                     app (Account, then Sign in) with the address " code { (app.server_url) } "."
-                }
-                p.muted { "Windows may say it protected your PC, as the app is not signed: choose More info, then Run anyway." }
-                p.muted { "The link works without signing in: you can send it to someone you trust." }
+        h2 { "Get the app" }
+        div.card {
+            div.download {
+                a.button.primary href=(downloads::windows()) { "Download for Windows" }
+                a href=(downloads::all()) { "Android TV and other downloads" }
             }
-        } @else if s.user.is_admin {
             p.muted {
-                "No app to download here (only administrators see this): the server image of a release holds it, or \
-                 set KESSL_DOWNLOADS_DIR (see the server's README)."
+                "To reach your computers from the app, sign in to this server in it, with the address "
+                code { (server_url) } "."
             }
+            p.muted { "Windows may say it protected your PC, as the app is not signed: choose More info, then Run anyway." }
         }
     }
 }
@@ -335,7 +313,7 @@ pub fn dashboard(
     computers: &[Computer],
     shared: &[SharedComputer],
     online: impl Fn(i64) -> bool,
-    app: &AppDownloads,
+    server_url: &str,
     ok: Option<&str>,
 ) -> Markup {
     page(
@@ -406,7 +384,7 @@ pub fn dashboard(
                      own an organisation it is shared with."
                 }
             }
-            (app_downloads(s, app))
+            (get_the_app(server_url))
         },
     )
 }

@@ -69,21 +69,10 @@ only see and reach their own computers.
 
 ### The app
 
-The home page offers the files of `/usr/local/share/kessl/downloads` (or
-`KESSL_DOWNLOADS_DIR`) for download. The image of each release holds the app of the same
-release there (`kessl-<version>-windows-x64.zip`, without the symbols of the GitHub release),
-so users get the app that matches the server, and nobody needs access to the GitHub repository.
-
-Only signed-in users see the link, but the link itself works without signing in, so they can
-send it to someone. It holds part of the file's SHA-256: it cannot be guessed, and it changes
-with each release (an old link answers "out of date").
-
-An image built from the sources (`docker compose up --build`) has no app: the Windows app
-cannot be built there. Put the zip in a folder and mount it in `compose.yaml` instead (the
-commented `volumes:` lines of the server). The server reads the folder when it starts: after
-changing its files, `docker compose restart server`. Files whose names have characters other
-than letters, digits, `.`, `-`, `_` and `+` are skipped (the log says so), as are files over
-256 MB.
+The home page links to Kessl's [releases on GitHub](https://github.com/atalier/kessl/releases): to
+the Windows installer of the server's own version, and to the release's page for the rest (the zip,
+the Android TV app). A server built from the sources (`docker compose up --build`) has no release of
+its own, and links to the latest one. The server itself holds no app.
 
 ## Configuration
 
@@ -96,7 +85,6 @@ than letters, digits, `.`, `-`, `_` and `+` are skipped (the log says so), as ar
 | `KESSL_HTTP_BIND` | listen address (default `0.0.0.0:8080`) |
 | `KESSL_RENDEZVOUS_HOST` | host name or IP the apps send UDP to (default: the host of `KESSL_PUBLIC_URL`). Set it when the web goes through a proxy on another machine or a CDN |
 | `KESSL_RELAY_PORTS` | relay port range (default `9422-9471`), published as is by compose. `off` disables the relay (then remove the relay line from `compose.yaml`'s ports) |
-| `KESSL_DOWNLOADS_DIR` | folder of the files the home page offers (default `/usr/local/share/kessl/downloads`, where the image puts the app; see [The app](#the-app)) |
 | `KESSL_RENDEZVOUS_BIND` | rendezvous listen address (default `0.0.0.0:9421`) |
 | `RUST_LOG` | log level (default `info,sqlx=warn`) |
 | `KESSL_OIDC_*` | single sign-on, below |

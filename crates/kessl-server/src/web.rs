@@ -78,7 +78,6 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/connections", get(connections))
         .route("/admin/sessions", get(sessions))
         .route("/admin/sessions/{id}", get(session_page))
-        .route("/download/{key}/{name}", get(download))
         .route("/join", get(join))
         .route("/static/style.css", get(stylesheet))
         .route("/healthz", get(|| async { "ok" }))
@@ -112,8 +111,8 @@ pub const STYLE: &str = include_str!("../assets/style.css");
 /// Where web links to share links through this server (`/join#kessl://…`, older versions) lead:
 /// they are no longer accepted, this says why and what to do. The link (in the fragment) is
 /// never sent here, and no script reads it.
-async fn join(State(st): State<AppState>) -> Response {
-    pages::join(&st.downloads).into_response()
+async fn join() -> Response {
+    pages::join().into_response()
 }
 
 /// The stylesheet's URL, versioned by its content: browsers keep it for good, and fetch the
@@ -180,8 +179,7 @@ struct CsrfForm {
 async fn dashboard(State(st): State<AppState>, session: Session, Query(done): Query<Done>) -> WebResult {
     let computers = db::computers_of(&st.db, session.user.id).await?;
     let shared = db::shared_with(&st.db, session.user.id).await?;
-    let app = pages::AppDownloads { files: &st.downloads, server_url: &st.cfg.public_url };
-    Ok(pages::dashboard(&session, &computers, &shared, |id| st.is_online(id), &app, done.message()).into_response())
+    Ok(pages::dashboard(&session, &computers, &shared, |id| st.is_online(id), &st.cfg.public_url, done.message()).into_response())
 }
 
 /// One of the session user's computers that can be connected to.
@@ -470,22 +468,6 @@ async fn delete_organisation(State(st): State<AppState>, session: Session, Path(
         tracing::info!("{} deleted organisation {id} ({})", session.user.email, view.organisation.name);
     }
     Ok(Redirect::to("/organisations?done=org-deleted").into_response())
-}
-
-/// A file of the home page. No sign-in: whoever has the link gets it (see `downloads`).
-async fn download(State(st): State<AppState>, Path((key, name)): Path<(String, String)>) -> WebResult {
-    let Some(d) = crate::downloads::find(&st.downloads, &key, &name) else {
-        let message = "This download link is out of date or wrong. Sign in to Kessl to get the current one.";
-        return Err(WebError::Denied(StatusCode::NOT_FOUND, message));
-    };
-    let disposition = format!("attachment; filename=\"{}\"", d.name);
-    let headers = [
-        (header::CONTENT_TYPE, d.content_type().to_string()),
-        (header::CONTENT_DISPOSITION, disposition),
-        // the link changes with the content
-        (header::CACHE_CONTROL, "public, max-age=31536000, immutable".to_string()),
-    ];
-    Ok((headers, d.content.clone()).into_response())
 }
 
 async fn computer_signout(
