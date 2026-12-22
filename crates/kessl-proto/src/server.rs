@@ -82,10 +82,16 @@ pub struct Me {
     pub user: UserInfo,
 }
 
-/// `GET /api/v1/computers`: the account's computers.
+/// `GET /api/v1/computers`: the account's computers, and those other accounts let it connect
+/// to.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Computers {
     pub computers: Vec<Computer>,
+    /// Computers of other accounts shared with this one: through their allow list or an
+    /// organisation. The person at their screen accepts each session, unless
+    /// [`Computer::co_owner`]. Missing from older servers; older apps ignore it.
+    #[serde(default)]
+    pub shared: Vec<Computer>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +102,21 @@ pub struct Computer {
     pub online: bool,
     /// Unix seconds.
     pub last_seen: Option<i64>,
+    /// The computer's account, when it is not the caller's own (see [`Computers::shared`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<UserInfo>,
+    /// A shared computer this account connects to without the question: it owns an
+    /// organisation the computer is shared with. Missing (false) from older servers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub co_owner: bool,
+    /// Guests connected to it now. Only for the caller's own computers and those it co-owns:
+    /// others are not told. Zero from older servers and hosts.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub guests: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 // `POST /api/v1/logout`: forgets the calling app's token (empty answer).
@@ -106,10 +127,10 @@ pub struct Computer {
 pub struct SessionReport {
     /// The app's version.
     pub app: String,
-    /// The rendezvous session, through the server (none for a share link).
+    /// The rendezvous session, through the server (none for a direct link).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<u64>,
-    /// The host, a computer of the account (none for a share link).
+    /// The host, a computer of the account (none for a direct link).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_computer_id: Option<i64>,
     pub host_name: String,
@@ -194,8 +215,13 @@ pub struct ServerInfo {
     pub fingerprint: String,
     /// Relaying is available (when no direct path between two computers works).
     pub relay: bool,
-    /// The rendezvous routes guests with one-time codes (`AppMsg::Codes`). Missing: older
-    /// servers, which do not.
+    /// Always false: only accounts connect through a server. Older versions routed guests
+    /// with one-time codes when true (and their hosts sent their codes); kept so that they
+    /// read false.
     #[serde(default)]
     pub codes: bool,
+    /// Hosts may say how many guests they have (`AppMsg::Guests`). False from older servers,
+    /// which would drop the connection.
+    #[serde(default)]
+    pub presence: bool,
 }

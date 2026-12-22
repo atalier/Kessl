@@ -12,10 +12,12 @@ mod video;
 
 use anyhow::Result;
 use kessl_net::identity::HostIdentity;
-use kessl_net::rendezvous::{CodeBook, HostLink, OneTimeTokens, RelayBinds};
+use kessl_net::lan::CodeBook;
+use kessl_net::rendezvous::{HostLink, OneTimeTokens, RelayBinds};
+pub use kessl_net::rendezvous::{Confirm, GuestRequest};
 use kessl_proto::link::ShareLink;
 use kessl_proto::server::ServerInfo;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -25,6 +27,10 @@ pub struct HostConfig {
     pub config_dir: PathBuf,
     /// Revoke previously shared links.
     pub rotate_token: bool,
+    /// Accept guests holding the share link (its permanent access token): anyone with it can
+    /// see and control this computer. Off by default: guests come through the server, as
+    /// accounts.
+    pub allow_link: bool,
     /// Address to put in the share link (defaults to the primary LAN address).
     pub public_addr: Option<String>,
     pub host_name: String,
@@ -34,11 +40,16 @@ pub struct HostConfig {
     pub allow_input: bool,
     /// File transfer with the guest in control.
     pub files: FileAccess,
-    /// Also share through a kessl server, with the account the app is signed in to.
+    /// Also share through a kessl server, with the account the app is signed in to: the
+    /// account's other computers can connect.
     pub server: Option<ServerAccount>,
-    /// One-time codes for guests (through the server): the UI makes them, the host accepts
-    /// each once.
+    /// One-time codes for guests on the local network: the UI makes them; while one waits, the
+    /// host answers guests looking for it ([`kessl_net::lan`]), and accepts each code once.
     pub codes: Arc<CodeBook>,
+    /// How the person at this computer's screen is asked before another account connects
+    /// through the server (accounts that put it on its allow list). None: they cannot be
+    /// asked, and only this computer's own account connects.
+    pub confirm: Option<Confirm>,
 }
 
 /// Who reads and writes the files guests exchange.
@@ -77,51 +88,52 @@ impl std::fmt::Debug for FileAccess {
 pub struct ServerAccount {
     pub info: ServerInfo,
     pub token: String,
-    /// The server's web address (its join page opens links through it).
-    pub url: String,
 }
 
 /// What a running host reports (for a UI).
 #[derive(Debug, Clone)]
 pub enum HostEvent {
-    /// Guests can connect with this link. Sent again with the link through the server once
-    /// shared there (it works from anywhere, with no port to open), and with the direct link
-    /// if the server refuses this computer.
-    Ready(ShareLink),
+    /// Listening. With the share link guests can use, when the host accepts links.
+    Ready(Option<ShareLink>),
+    /// `NAME (address)`, for the person at the screen; the same text when it leaves.
     GuestConnected(String),
     GuestLeft(String),
     /// Sharing through the server: state changes.
     Server(HostLink),
 }
 
-/// Runs the host until Ctrl+C, printing the share link (and a one-time code, if asked).
+/// Runs the host until Ctrl+C, printing who can connect (and the share link, if it accepts it).
+/// `one_time_code`: also print a one-time code, for a guest on the local network.
 pub async fn run(cfg: HostConfig, one_time_code: bool) -> Result<()> {
-    let web = cfg.server.as_ref().map(|s| format!("{}/join#", s.url.trim_end_matches('/')));
-    let codes = cfg.codes.clone();
-    let code_shown = std::sync::atomic::AtomicBool::new(false);
-    if one_time_code && cfg.server.is_none() {
-        anyhow::bail!("one-time codes go through a Kessl server: sign in first (kessl-cli login <server>)");
+    if cfg.server.is_none() && !cfg.allow_link && !one_time_code {
+        tracing::warn!(
+            "nobody can connect: sign in to a Kessl server (kessl-cli login), let people connect with a link \
+             (--share-link), or give a one-time code (--code)"
+        );
     }
+    let codes = cfg.codes.clone();
     let events = Arc::new(move |e: HostEvent| match e {
-        HostEvent::Ready(link) => match (&link.via, &web) {
-            (Some(_), Some(web)) => println!(
-                "\nShare this link with your guest (it works from anywhere):\n\n    {link}\n\n\
-                 or this web page, which opens it (or offers the app to download):\n\n    {web}{link}\n"
-            ),
-            _ => println!("\nShare this link with your guest:\n\n    {link}\n"),
-        },
-        HostEvent::Server(HostLink::Online { email, .. }) => {
-            println!(
-                "Shared through the server: computers signed in as {email} can connect, and so can anyone \
-                 with the link above, from anywhere (no port to open).\n"
-            );
-            if one_time_code && !code_shown.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                let code = codes.create();
+        HostEvent::Ready(link) => {
+            if let Some(link) = link {
                 println!(
-                    "One-time code: {code}\n\nValid once, for {} minutes: kessl-cli connect --code {code}\n",
-                    kessl_net::rendezvous::CODE_LIFETIME.as_secs() / 60
+                    "\nAnyone with this link can see and control this computer (on this network, or through an open \
+                     port):\n\n    {link}\n"
                 );
             }
+            if one_time_code {
+                println!(
+                    "\nOne-time code, for one person on this network, within {} minutes:\n\n    {}\n\nThey type it in \
+                     Kessl (kessl-cli connect --code …) and can then see and control this computer.\n",
+                    kessl_net::lan::CODE_LIFETIME.as_secs() / 60,
+                    codes.create()
+                );
+            }
+        }
+        HostEvent::Server(HostLink::Online { email, .. }) => {
+            println!("Shared through the server: your computers signed in as {email} can connect, from anywhere.\n");
+        }
+        HostEvent::Server(HostLink::NotShared { reason }) => {
+            println!("Not shared through the server: {reason}\nAsking again every 30 seconds.\n");
         }
         _ => {}
     });
@@ -155,10 +167,15 @@ pub async fn serve(
         port,
         token: identity.token.clone(),
         fingerprint: identity.fingerprint.clone(),
-        via: None,
     };
     tracing::info!("host '{}' listening on UDP {}", cfg.host_name, endpoint.local_addr()?);
-    events(HostEvent::Ready(link.clone()));
+    if cfg.allow_link {
+        tracing::warn!("the share link is accepted: anyone holding it can see and control this computer");
+    }
+    events(HostEvent::Ready(cfg.allow_link.then_some(link)));
+    // guests with a one-time code find this host on the local network, while one waits
+    let announce = kessl_net::lan::Announce { name: cfg.host_name.clone(), port, fingerprint: identity.fingerprint.clone() };
+    let lan = tokio::spawn(kessl_net::lan::serve(cfg.codes.clone(), announce, lan_ip(cfg.bind)));
 
     let displays = kessl_media::display::enumerate()?;
     log_displays(&displays);
@@ -201,29 +218,23 @@ pub async fn serve(
             }
         })
     };
-    let token: Arc<str> = identity.token.clone().into();
+    // the link's token, when links are accepted
+    let token: Option<Arc<str>> = cfg.allow_link.then(|| identity.token.clone().into());
     let one_time = Arc::new(OneTimeTokens::default());
     let relays = Arc::new(RelayBinds::default());
+    // told to the server: the account's other computers see that this one is in use
+    let guests = Arc::new(tokio::sync::watch::channel(0u32).0);
     let registration = cfg.server.clone().map(|account| {
         let events = events.clone();
-        let server_link = kessl_net::rendezvous::server_link(&account.info, &link);
-        let direct_link = link.clone();
         let reg = kessl_net::rendezvous::HostRegistration {
             server: account.info,
             app_token: account.token,
             fingerprint: identity.fingerprint.clone(),
-            share: server_link.via.as_ref().map(|v| v.share.clone()),
-            codes: cfg.codes.clone(),
             tokens: one_time.clone(),
             relays: relays.clone(),
-            events: Arc::new(move |state| {
-                match &state {
-                    HostLink::Online { .. } => events(HostEvent::Ready(server_link.clone())),
-                    HostLink::Offline { retrying: false, .. } => events(HostEvent::Ready(direct_link.clone())),
-                    _ => {}
-                }
-                events(HostEvent::Server(state))
-            }),
+            events: Arc::new(move |state| events(HostEvent::Server(state))),
+            confirm: cfg.confirm.clone(),
+            guests: guests.subscribe(),
         };
         tokio::spawn(kessl_net::rendezvous::host_loop(endpoint.clone(), raw, reg))
     });
@@ -240,24 +251,30 @@ pub async fn serve(
                 let fingerprint = identity.fingerprint.clone();
                 let relays = relays.clone();
                 let events = events.clone();
+                let guests = guests.clone();
                 tokio::spawn(async move {
                     let authorize = |t: &str| {
-                        kessl_net::endpoint::ring_constant_time_eq(t.as_bytes(), token.as_bytes())
-                            || one_time.take(t)
+                        one_time.take(t)
                             || codes.take(t, &fingerprint)
+                            || token.as_ref().is_some_and(|token| kessl_net::endpoint::ring_constant_time_eq(t.as_bytes(), token.as_bytes()))
                     };
                     match kessl_net::endpoint::accept_guest(incoming, authorize).await {
                         Ok((conn, remote, quic)) => {
                             // through the relay: keep binding to it until the guest leaves
-                            let _relay_binder = relays.claim(remote);
+                            let relay = relays.claim(remote);
+                            let relay_kbps = relay.as_ref().and_then(|r| r.max_kbps);
                             tracing::info!("guest {remote} authenticated");
-                            events(HostEvent::GuestConnected(remote.to_string()));
-                            if let Err(e) = session::run_guest(ctx, conn, quic, remote).await {
+                            let mut present = None;
+                            let connected = |name: &str| {
+                                present = Some(Present::new(format!("{name} ({})", remote.ip().to_canonical()), events, guests));
+                            };
+                            if let Err(e) = session::run_guest(ctx, conn, quic, remote, relay_kbps, connected).await {
                                 tracing::warn!("guest {remote} session ended with error: {e:#}");
                             } else {
                                 tracing::info!("guest {remote} disconnected");
                             }
-                            events(HostEvent::GuestLeft(remote.to_string()));
+                            drop(present);
+                            drop(relay);
                         }
                         Err(e) => tracing::warn!("{e:#}"),
                     }
@@ -270,8 +287,47 @@ pub async fn serve(
         task.abort();
     }
     display_watch.abort();
+    lan.abort();
     endpoint.close(0u32.into(), b"host shutdown");
     Ok(())
+}
+
+/// A guest that is connected: announced, counted, and said to have left when dropped.
+struct Present {
+    label: String,
+    events: Arc<dyn Fn(HostEvent) + Send + Sync>,
+    guests: Arc<tokio::sync::watch::Sender<u32>>,
+}
+
+impl Present {
+    fn new(label: String, events: Arc<dyn Fn(HostEvent) + Send + Sync>, guests: Arc<tokio::sync::watch::Sender<u32>>) -> Self {
+        guests.send_modify(|n| *n += 1);
+        events(HostEvent::GuestConnected(label.clone()));
+        Self { label, events, guests }
+    }
+}
+
+impl Drop for Present {
+    fn drop(&mut self) {
+        self.guests.send_modify(|n| *n -= 1);
+        (self.events)(HostEvent::GuestLeft(self.label.clone()));
+    }
+}
+
+/// Whether guests' gamepads work on this computer (on Windows: the ViGEmBus driver is there).
+#[cfg(windows)]
+pub fn gamepads_available() -> bool {
+    vigem_client::Client::connect().is_ok()
+}
+
+/// The IPv4 address guests with a code find the host at: the one it listens on (any for a
+/// host listening on every address).
+fn lan_ip(bind: SocketAddr) -> Ipv4Addr {
+    match bind.ip() {
+        IpAddr::V4(ip) => ip,
+        IpAddr::V6(ip) if ip.is_loopback() => Ipv4Addr::LOCALHOST,
+        IpAddr::V6(ip) => ip.to_ipv4_mapped().unwrap_or(Ipv4Addr::UNSPECIFIED),
+    }
 }
 
 /// Logs the displays, and why some cannot be streamed.

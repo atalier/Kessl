@@ -1,33 +1,76 @@
-//! Updates, from the releases of github.com/atalier/kessl.
+//! Updates, from the releases of github.com/atalier/kessl, on a [`Channel`].
 //!
 //! Each release publishes `latest.json` ([`Manifest`]): its version, and for each platform the
-//! installer's URL and SHA-256. `releases/latest/download/latest.json` always serves the newest
-//! one (a plain HTTPS download: no API rate limit).
+//! installer's URL and SHA-256.
 //!
-//! * The launcher checks at start and twice a day. Installed by the MSI, it offers **Update**:
-//!   it downloads the MSI, checks it, and runs it (Windows asks for administrator rights).
-//!   The Restart Manager then closes the running launcher and starts it again (it registers
-//!   for that: [`register_restart`]). Otherwise (the zip), it offers the download page.
-//! * The kessl service checks the same way and installs updates by itself, silently
-//!   ([`service_loop`]): a computer reached unattended stays up to date.
+//! * **Stable**: the latest release. `releases/latest/download/latest.json` always serves its
+//!   manifest (a plain HTTPS download: no API rate limit). Pre-releases are never offered.
+//! * **Canary**: the latest release, or the newest pre-release if it is newer (pre-releases
+//!   come from tags on `develop`, see .github/workflows/release.yml). The GitHub API lists the
+//!   releases (60 requests an hour per address without a token: checks are rare), then the
+//!   pre-release's own `latest.json` is downloaded.
+//!
+//! Only a newer version is offered (semantic versioning: `0.3.0-canary.2` comes after
+//! `0.3.0-canary.1` and before `0.3.0`), so going back to Stable keeps a pre-release until a
+//! release passes it.
+//!
+//! * The launcher checks at start and twice a day, and when asked (**Check for updates**), on
+//!   the user's channel. Installed by the MSI, it offers **Update**: it downloads the MSI, checks
+//!   it, and runs it (Windows asks for administrator rights). The Restart Manager then closes the
+//!   running launcher and starts it again (it registers for that: [`register_restart`]).
+//!   Otherwise (the zip), it offers the release's page.
+//! * The kessl service checks the same way, on its own channel (the installing user's, or
+//!   `kessl-cli service channel`), and installs updates by itself, silently ([`service_loop`]):
+//!   a computer reached unattended stays up to date.
 //!
 //! An installer is used only if its SHA-256 is the manifest's and, when this program is
 //! signed (Authenticode), if it is valid and signed by the same publisher.
-//! `KESSL_UPDATE_URL` replaces the manifest's URL (tests); `off` turns updates off.
+//! `KESSL_UPDATE_URL` replaces the stable manifest's URL and `KESSL_UPDATE_RELEASES_URL` the
+//! release list's (tests); `KESSL_UPDATE_URL=off` turns updates off.
 
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const MANIFEST_URL: &str = "https://github.com/atalier/kessl/releases/latest/download/latest.json";
-/// Where a user of the zip downloads the new version.
+/// The newest releases, pre-releases included (GitHub API).
+const RELEASES_URL: &str = "https://api.github.com/repos/atalier/kessl/releases?per_page=20";
+/// Where a user of the zip downloads a new release.
 pub const DOWNLOAD_PAGE: &str = "https://github.com/atalier/kessl/releases/latest";
 /// How often running apps look for an update.
 pub const CHECK_EVERY: Duration = Duration::from_secs(12 * 3600);
 /// The largest installer accepted.
 const MAX_SIZE: u64 = 512 * 1024 * 1024;
+
+/// Which releases to update to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Channel {
+    /// The releases.
+    #[default]
+    Stable,
+    /// The pre-releases too: changes sooner, less tested.
+    Canary,
+}
+
+impl Channel {
+    /// As the command line takes it.
+    pub fn id(self) -> &'static str {
+        match self {
+            Channel::Stable => "stable",
+            Channel::Canary => "canary",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Channel::Stable => "Stable",
+            Channel::Canary => "Canary",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Manifest {
@@ -47,6 +90,35 @@ pub struct Asset {
 pub struct Available {
     pub version: String,
     pub installer: Option<Asset>,
+    /// The release's page (for the zip: where to download it).
+    pub page: String,
+    pub prerelease: bool,
+}
+
+impl Available {
+    /// `0.3.0`, or `0.3.0 (pre-release)`.
+    pub fn label(&self) -> String {
+        if self.prerelease { format!("{} (pre-release)", self.version) } else { self.version.clone() }
+    }
+}
+
+/// A release, as the GitHub API lists it.
+#[derive(Debug, Deserialize)]
+struct Release {
+    tag_name: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    html_url: String,
+    #[serde(default)]
+    assets: Vec<ReleaseAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReleaseAsset {
+    name: String,
+    browser_download_url: String,
 }
 
 fn manifest_url() -> Option<String> {
@@ -57,17 +129,30 @@ fn manifest_url() -> Option<String> {
     }
 }
 
-/// `1.2.3` → (1, 2, 3); anything after a `-` or `+` is ignored.
-fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
-    let core = v.trim().trim_start_matches('v').split(['-', '+']).next()?;
-    let mut parts = core.split('.').map(|p| p.parse::<u64>().ok());
-    Some((parts.next()??, parts.next().flatten().unwrap_or(0), parts.next().flatten().unwrap_or(0)))
+fn releases_url() -> String {
+    std::env::var("KESSL_UPDATE_RELEASES_URL").ok().filter(|u| !u.is_empty()).unwrap_or_else(|| RELEASES_URL.to_string())
 }
 
-/// Whether `candidate` is newer than `current`.
+/// `1.2.3`, `v1.2.3-canary.4`; a missing minor or patch is 0 (`1.2`).
+fn parse_version(v: &str) -> Option<semver::Version> {
+    let v = v.trim().trim_start_matches('v');
+    if let Ok(version) = semver::Version::parse(v) {
+        return Some(version);
+    }
+    let (core, rest) = v.split_at(v.find(['-', '+']).unwrap_or(v.len()));
+    let mut parts: Vec<&str> = core.split('.').collect();
+    if parts.len() > 3 {
+        return None;
+    }
+    parts.resize(3, "0");
+    semver::Version::parse(&format!("{}{rest}", parts.join("."))).ok()
+}
+
+/// Whether `candidate` is newer than `current` (a pre-release comes before its release; build
+/// metadata does not count).
 pub fn newer(candidate: &str, current: &str) -> bool {
     match (parse_version(candidate), parse_version(current)) {
-        (Some(a), Some(b)) => a > b,
+        (Some(a), Some(b)) => a.cmp_precedence(&b).is_gt(),
         _ => false,
     }
 }
@@ -82,22 +167,89 @@ fn agent() -> ureq::Agent {
         .into()
 }
 
-/// The newest release, if newer than this program. `Ok(None)`: up to date (or updates off).
-pub fn check() -> Result<Option<Available>> {
-    let Some(url) = manifest_url() else { return Ok(None) };
-    let manifest: Manifest = agent()
-        .get(&url)
+fn manifest(agent: &ureq::Agent, url: &str) -> Result<Manifest> {
+    agent
+        .get(url)
         .call()
         .with_context(|| format!("cannot reach {url}"))?
         .body_mut()
         .with_config()
         .limit(64 * 1024)
         .read_json()
-        .context("the update manifest is not valid")?;
-    if !newer(&manifest.version, env!("CARGO_PKG_VERSION")) {
-        return Ok(None);
+        .context("the update manifest is not valid")
+}
+
+/// The latest release.
+fn latest_release(agent: &ureq::Agent, url: &str) -> Result<Available> {
+    let m = manifest(agent, url)?;
+    Ok(Available { version: m.version, installer: m.windows, page: DOWNLOAD_PAGE.to_string(), prerelease: false })
+}
+
+/// The newest of `releases` that is a published pre-release with a manifest.
+fn newest_prerelease(releases: &[Release]) -> Option<(&Release, &ReleaseAsset)> {
+    releases
+        .iter()
+        .filter(|r| r.prerelease && !r.draft)
+        .filter_map(|r| Some((parse_version(&r.tag_name)?, r, r.assets.iter().find(|a| a.name == "latest.json")?)))
+        .max_by(|a, b| a.0.cmp_precedence(&b.0))
+        .map(|(_, r, a)| (r, a))
+}
+
+/// The newest pre-release, if there is one.
+fn latest_prerelease(agent: &ureq::Agent, url: &str) -> Result<Option<Available>> {
+    let releases: Vec<Release> = match agent
+        .get(url)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .call()
+    {
+        Ok(mut response) => {
+            response.body_mut().with_config().limit(4 * 1024 * 1024).read_json().context("the list of releases is not valid")?
+        }
+        Err(ureq::Error::StatusCode(403 | 429)) => {
+            bail!("GitHub limits how often this network asks for its releases: try again in an hour")
+        }
+        Err(e) => return Err(e).with_context(|| format!("cannot reach {url}")),
+    };
+    let Some((release, asset)) = newest_prerelease(&releases) else { return Ok(None) };
+    let m = manifest(agent, &asset.browser_download_url)?;
+    Ok(Some(Available { version: m.version, installer: m.windows, page: release.html_url.clone(), prerelease: true }))
+}
+
+/// The newest version on `channel`, if newer than this program. `Ok(None)`: up to date (or
+/// updates off).
+pub fn check(channel: Channel) -> Result<Option<Available>> {
+    let Some(url) = manifest_url() else { return Ok(None) };
+    check_at(channel, env!("CARGO_PKG_VERSION"), &url, &releases_url())
+}
+
+/// [`check`] for `current`, with the stable manifest at `manifest_url` and the releases at
+/// `releases_url`.
+fn check_at(channel: Channel, current: &str, manifest_url: &str, releases_url: &str) -> Result<Option<Available>> {
+    let agent = agent();
+    let mut found = vec![latest_release(&agent, manifest_url).map(Some)];
+    if channel == Channel::Canary {
+        found.push(latest_prerelease(&agent, releases_url));
     }
-    Ok(Some(Available { version: manifest.version, installer: manifest.windows }))
+    let mut best: Option<Available> = None;
+    let mut error = None;
+    for result in found {
+        match result {
+            Ok(Some(a)) if best.as_ref().is_none_or(|b| newer(&a.version, &b.version)) => best = Some(a),
+            Ok(_) => {}
+            Err(e) => error = Some(e),
+        }
+    }
+    match (best.filter(|b| newer(&b.version, current)), error) {
+        (Some(available), error) => {
+            if let Some(e) = error {
+                tracing::info!("update check, in part: {e:#}");
+            }
+            Ok(Some(available))
+        }
+        (None, Some(e)) => Err(e),
+        (None, None) => Ok(None),
+    }
 }
 
 /// Installed by the MSI: this program is the one the MSI put in its folder.
@@ -228,11 +380,11 @@ pub fn install_silent(msi: &Path) -> Result<()> {
 }
 
 /// Tells the Restart Manager how to start this launcher again after an update closed it
-/// (`background`: in the notification area, sharing).
-pub fn register_restart(background: bool) {
+/// (`hosting`: in the notification area, hosting).
+pub fn register_restart(hosting: bool) {
     use windows::Win32::System::Recovery::{REGISTER_APPLICATION_RESTART_FLAGS, RegisterApplicationRestart};
     use windows::core::HSTRING;
-    let args = HSTRING::from(if background { "background" } else { "" });
+    let args = HSTRING::from(if hosting { "background --host" } else { "" });
     // started again only after an update or a restart of Windows, never after a crash or hang
     let flags = REGISTER_APPLICATION_RESTART_FLAGS(1 | 2); // RESTART_NO_CRASH | RESTART_NO_HANG
     if let Err(e) = unsafe { RegisterApplicationRestart(&args, flags) } {
@@ -240,8 +392,8 @@ pub fn register_restart(background: bool) {
     }
 }
 
-/// The service's updates: checks a few minutes after it starts, then twice a day, and installs
-/// a newer release by itself.
+/// The service's updates: checks a few minutes after it starts, then twice a day, on its
+/// channel, and installs a newer release by itself.
 pub fn service_loop() {
     std::thread::sleep(Duration::from_secs(300));
     loop {
@@ -249,9 +401,10 @@ pub fn service_loop() {
             tracing::info!("not installed by the MSI: the service does not update itself");
             return;
         }
-        match check().and_then(|a| a.map(|a| download(&a).map(|msi| (a, msi))).transpose()) {
+        let channel = crate::service::update_channel();
+        match check(channel).and_then(|a| a.map(|a| download(&a).map(|msi| (a, msi))).transpose()) {
             Ok(Some((available, msi))) => {
-                tracing::info!("updating to Kessl {}", available.version);
+                tracing::info!("updating to Kessl {} ({} channel)", available.version, channel.name());
                 match install_silent(&msi) {
                     Ok(()) => return,
                     Err(e) => tracing::warn!("cannot update: {e:#}"),
@@ -375,6 +528,41 @@ mod tests {
         assert!(!newer("0.0.9", "0.1.0"));
         assert!(!newer("garbage", "0.1.0"));
         assert!(newer("0.2", "0.1.5"));
+        // pre-releases: after the previous release, before their own
+        assert!(newer("0.3.0-canary.1", "0.2.0"));
+        assert!(newer("0.3.0-canary.2", "0.3.0-canary.1"));
+        assert!(newer("0.3.0-canary.10", "0.3.0-canary.9"));
+        assert!(newer("0.3.0", "0.3.0-canary.2"));
+        assert!(!newer("0.3.0-canary.2", "0.3.0"));
+        assert!(!newer("0.2.1-canary.1", "0.3.0-canary.1"));
+        assert!(!newer("0.3.0+abc", "0.3.0"));
+    }
+
+    fn release(tag: &str, prerelease: bool, draft: bool, manifest: bool) -> Release {
+        let assets = manifest.then(|| ReleaseAsset { name: "latest.json".into(), browser_download_url: format!("https://x/{tag}/latest.json") });
+        Release { tag_name: tag.into(), draft, prerelease, html_url: format!("https://x/{tag}"), assets: assets.into_iter().collect() }
+    }
+
+    #[test]
+    fn newest_prerelease_of_a_list() {
+        let list = vec![
+            release("v0.3.0-canary.10", true, true, true), // a draft
+            release("v0.2.1", false, false, true),         // a release
+            release("v0.3.0-canary.9", true, false, true),
+            release("v0.3.0-canary.11", true, false, false), // no manifest (still uploading)
+            release("v0.3.0-canary.2", true, false, true),
+            release("nightly", true, false, true),
+        ];
+        let (r, a) = newest_prerelease(&list).unwrap();
+        assert_eq!(r.tag_name, "v0.3.0-canary.9");
+        assert_eq!(a.browser_download_url, "https://x/v0.3.0-canary.9/latest.json");
+        assert!(newest_prerelease(&list[1..2]).is_none());
+        // the API's own format
+        let api: Vec<Release> = serde_json::from_str(
+            r#"[{"tag_name":"v0.3.0-canary.1","draft":false,"prerelease":true,"html_url":"https://github.com/atalier/kessl/releases/tag/v0.3.0-canary.1","body":"…","assets":[{"name":"latest.json","browser_download_url":"https://github.com/atalier/kessl/releases/download/v0.3.0-canary.1/latest.json","size":1}]}]"#,
+        )
+        .unwrap();
+        assert_eq!(newest_prerelease(&api).unwrap().0.tag_name, "v0.3.0-canary.1");
     }
 
     #[test]
@@ -387,13 +575,81 @@ mod tests {
         assert_eq!(m.windows.unwrap().sha256, "ab");
     }
 
+    /// Serves `files` (path → body; any other path: 404) over HTTP on loopback, until dropped
+    /// with the test: its address.
+    fn serve(files: Vec<(&'static str, String)>) -> String {
+        use std::io::{BufRead, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut request = String::new();
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let _ = reader.read_line(&mut request);
+                // the rest of the request's head
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    line.clear();
+                }
+                let path = request.split(' ').nth(1).unwrap_or("").to_string();
+                let (status, body) = match files.iter().find(|(p, _)| *p == path) {
+                    Some((_, body)) => ("200 OK", body.clone()),
+                    None => ("404 Not Found", String::new()),
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        addr
+    }
+
+    #[test]
+    fn checks_on_each_channel() {
+        let manifest = |v: &str| format!(r#"{{"version":"{v}","windows":{{"url":"https://x/{v}.msi","sha256":"ab"}}}}"#);
+        let pre = |addr: &str| {
+            format!(
+                r#"[{{"tag_name":"v0.3.0-canary.2","prerelease":true,"draft":false,"html_url":"https://x/canary.2","assets":[{{"name":"latest.json","browser_download_url":"{addr}/canary.2.json"}}]}},
+                   {{"tag_name":"v0.2.1","prerelease":false,"draft":false,"html_url":"https://x/0.2.1","assets":[]}}]"#
+            )
+        };
+        // the address is known once serving: a first server gives it, a second serves the list
+        let files = serve(vec![("/latest.json", manifest("0.2.1")), ("/canary.2.json", manifest("0.3.0-canary.2"))]);
+        let releases = serve(vec![("/releases", pre(&files))]);
+        let (stable, list) = (format!("{files}/latest.json"), format!("{releases}/releases"));
+
+        // Stable: the release only
+        let a = check_at(Channel::Stable, "0.2.0", &stable, &list).unwrap().unwrap();
+        assert_eq!((a.version.as_str(), a.prerelease, a.page.as_str()), ("0.2.1", false, DOWNLOAD_PAGE));
+        assert!(check_at(Channel::Stable, "0.2.1", &stable, &list).unwrap().is_none());
+        assert!(check_at(Channel::Stable, "0.3.0-canary.1", &stable, &list).unwrap().is_none());
+        // Canary: the newer of the two
+        let a = check_at(Channel::Canary, "0.2.0", &stable, &list).unwrap().unwrap();
+        assert_eq!((a.version.as_str(), a.prerelease, a.page.as_str()), ("0.3.0-canary.2", true, "https://x/canary.2"));
+        assert_eq!(a.installer.as_ref().unwrap().url, "https://x/0.3.0-canary.2.msi");
+        assert_eq!(a.label(), "0.3.0-canary.2 (pre-release)");
+        assert!(check_at(Channel::Canary, "0.3.0-canary.2", &stable, &list).unwrap().is_none());
+        // the list unreachable: the release still comes, and nothing found is an error
+        let gone = format!("{releases}/gone");
+        assert_eq!(check_at(Channel::Canary, "0.2.0", &stable, &gone).unwrap().unwrap().version, "0.2.1");
+        assert!(check_at(Channel::Canary, "0.2.1", &stable, &gone).is_err());
+    }
+
     /// `KESSL_TEST_INSTALLER_URL` and `KESSL_TEST_INSTALLER_SHA256`: a served installer.
     #[test]
     #[ignore]
     fn download_checks_the_hash() {
         let url = std::env::var("KESSL_TEST_INSTALLER_URL").unwrap();
         let sha256 = std::env::var("KESSL_TEST_INSTALLER_SHA256").unwrap();
-        let good = Available { version: "9.9.9".into(), installer: Some(Asset { url: url.clone(), sha256 }) };
+        let good = Available {
+            version: "9.9.9".into(),
+            installer: Some(Asset { url: url.clone(), sha256 }),
+            page: DOWNLOAD_PAGE.into(),
+            prerelease: false,
+        };
         let path = download(&good).unwrap();
         assert!(path.ends_with("kessl-9.9.9-windows-x64.msi") && path.exists());
         let bad = Available { installer: Some(Asset { url, sha256: "00".repeat(32) }), ..good };

@@ -78,7 +78,7 @@ is no Linux app yet: run the host on its own with
 cargo run -p kessl-host --example host -- [--test-pattern] [port]
 ```
 
-and connect from a Windows guest with the link it prints.
+and connect from a Windows guest with the link it prints (the example accepts its share link).
 
 ## Project layout
 
@@ -116,8 +116,8 @@ DATABASE_URL=postgres://postgres:dev@localhost:15432/postgres cargo test -p kess
 
 - **Keep your own settings out of it.** Point `KESSL_CONFIG_DIR` and `LOCALAPPDATA` to scratch
   folders, and set `KESSL_SENTRY_DSN=` (empty) so no reports are sent.
-- **Host and guest on one computer.** `kessl-cli host --test-pattern --bind 127.0.0.1:19500`
-  and `kessl-cli connect <link> --no-input --no-audio`: the test pattern needs no real desktop,
+- **Host and guest on one computer.** `kessl-cli host --share-link --no-server --test-pattern
+  --bind 127.0.0.1:19500` and `kessl-cli connect <link> --no-input --no-audio`: the test pattern needs no real desktop,
   and `--no-input` stops both sides fighting over your mouse.
 - **Input without risk.** `KESSL_INPUT_DRY_RUN=1` on the host logs the input it receives instead
   of injecting it.
@@ -158,8 +158,22 @@ GitHub release by [`.github/workflows/release.yml`](.github/workflows/release.ym
 - `kessl-server-<version>-linux-x64.tar.gz`: the server as a static binary;
 - `kessl-tv-<version>.apk`: the Android TV app;
 - `latest.json`: the update manifest the apps read;
-- the server image `ghcr.io/atalier/kessl:<version>` and `:latest`, holding the app for its
-  download page.
+- the server image `ghcr.io/atalier/kessl:<version>` and `:latest`, whose home page links to
+  the installer of the same release.
+
+**Pre-releases** come from tags on `develop`. Tag a commit of `develop` with the next release's
+version and a label, then push the tag:
+
+```
+git tag v0.3.0-canary.1 && git push origin v0.3.0-canary.1
+```
+
+The same workflow builds it and publishes a GitHub pre-release (the image as
+`:<version>` and `:canary`). Apps on the **Canary** update channel get it; **Stable** never
+does. Number the next ones `v0.3.0-canary.2` and so on. The workflow refuses a tag that is not on
+`develop`, has no label, or does not come after the latest release. Once `develop` is merged into
+`main`, GitVersion counts the tag and the release is `0.3.0`. Its installer replaces the
+pre-releases' installers, which carry the same Windows Installer version, 0.3.0.
 
 [GitVersion](https://gitversion.net) numbers releases from the tags and commit messages
 ([`GitVersion.yml`](GitVersion.yml)): each release is the previous one + 1 patch. In a commit

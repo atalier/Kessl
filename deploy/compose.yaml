@@ -43,11 +43,22 @@ services:
       KESSL_OIDC_TRUST_EMAIL: ${KESSL_OIDC_TRUST_EMAIL:-false}
       KESSL_RENDEZVOUS_HOST: ${KESSL_RENDEZVOUS_HOST:-}
       KESSL_RELAY_PORTS: ${KESSL_RELAY_PORTS:-9422-9471}
+      KESSL_REGISTRATION: ${KESSL_REGISTRATION:-false}
+      KESSL_SMTP_URL: ${KESSL_SMTP_URL:-}
+      KESSL_SMTP_FROM: ${KESSL_SMTP_FROM:-}
+      KESSL_REGISTRATION_COMPUTERS: ${KESSL_REGISTRATION_COMPUTERS:-1}
+      KESSL_REGISTRATION_RELAYED: ${KESSL_REGISTRATION_RELAYED:-1}
+      KESSL_REGISTRATION_RELAY_MBPS: ${KESSL_REGISTRATION_RELAY_MBPS:-10}
+      KESSL_OPERATOR_NAME: ${KESSL_OPERATOR_NAME:-}
+      KESSL_OPERATOR_CONTACT: ${KESSL_OPERATOR_CONTACT:-}
+      KESSL_LEGAL_RECORDS: ${KESSL_LEGAL_RECORDS:-}
       RUST_LOG: ${RUST_LOG:-info,sqlx=warn}
-    # The app the home page offers: a release image holds it. Built from the sources, the
-    # image has none: put kessl-<version>-windows-x64.zip in ./downloads and uncomment.
-    #volumes:
-    #  - ./downloads:/usr/local/share/kessl/downloads:ro
+    # the log holds addresses: keep little of it
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
     ports:
       - "${KESSL_HTTP_PORT:-8080}:8080/tcp"
       # rendezvous and relay: the ports inside and outside must match (apps are told them)

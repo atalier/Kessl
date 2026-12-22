@@ -294,7 +294,7 @@ impl Drop for Loopback {
 }
 
 /// Opus, low delay (CELT only, 10 ms frames): music and voice from the host's applications.
-struct Encoder {
+pub(crate) struct Encoder {
     st: *mut unsafe_libopus::OpusEncoder,
     out: Vec<u8>,
 }
@@ -303,7 +303,7 @@ struct Encoder {
 unsafe impl Send for Encoder {}
 
 impl Encoder {
-    fn new() -> Result<Self> {
+    pub(crate) fn new() -> Result<Self> {
         let mut err = 0;
         let st = unsafe {
             unsafe_libopus::opus_encoder_create(SAMPLE_RATE as i32, CHANNELS as i32, unsafe_libopus::OPUS_APPLICATION_RESTRICTED_LOWDELAY, &mut err)
@@ -319,7 +319,7 @@ impl Encoder {
     }
 
     /// One frame of interleaved stereo samples.
-    fn encode(&mut self, pcm: &[f32]) -> Result<Bytes> {
+    pub(crate) fn encode(&mut self, pcm: &[f32]) -> Result<Bytes> {
         let n = unsafe { unsafe_libopus::opus_encode_float(self.st, pcm.as_ptr(), FRAME as i32, self.out.as_mut_ptr(), self.out.len() as i32) };
         if n < 0 {
             bail!("Opus encoding failed ({n})");

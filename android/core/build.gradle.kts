@@ -91,7 +91,8 @@ abstract class LegalAssetsTask : DefaultTask() {
 
 val legalAssets = tasks.register<LegalAssetsTask>("legalAssets") {
     license.from(repo.file("LICENSE"))
-    notices.from(providers.gradleProperty("kessl.notices").map { rootProject.file(it) })
+    // a provider without a value fails the build: only when given
+    providers.gradleProperty("kessl.notices").orNull?.let { notices.from(rootProject.file(it)) }
     outDir.set(layout.buildDirectory.dir("generated/legal"))
 }
 

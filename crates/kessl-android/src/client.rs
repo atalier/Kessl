@@ -13,7 +13,7 @@ use kessl_net::control::ControlSender;
 use kessl_proto::msg::ClientMsg;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -78,6 +78,7 @@ struct Shared {
 
 pub struct Client {
     pub input: Arc<AndroidInput>,
+    muted: Arc<AtomicBool>,
     shared: Arc<Shared>,
     shutdown: tokio::sync::watch::Sender<bool>,
     runtime: Option<tokio::runtime::Runtime>,
@@ -86,14 +87,16 @@ pub struct Client {
 }
 
 impl Client {
+    /// `muted`: the session starts without sound; [`Client::set_muted`] changes it.
     /// Connects (in the background) and shows the host's primary display on `window`.
-    pub fn start(cfg: ClientConfig, window: NativeWindow) -> Result<Self> {
+    pub fn start(cfg: ClientConfig, muted: bool, window: NativeWindow) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("kessl-net")
             .enable_all()
             .build()?;
         let events = Events::default();
+        let muted = Arc::new(AtomicBool::new(muted));
         let input = Arc::new(AndroidInput::new(events.clone()));
         let rtt_us = Arc::new(AtomicU64::new(0));
         let shared = Arc::new(Shared {
@@ -109,7 +112,7 @@ impl Client {
         let session = {
             let sink = sink.clone();
             let bridge = cfg.input.then(|| input.clone() as Arc<dyn InputBridge>);
-            let audio = cfg.audio.then(|| Arc::new(crate::audio::AAudio) as Arc<dyn kessl_client_core::audio::AudioOutput>);
+            let audio = cfg.audio.then(|| Arc::new(crate::audio::AAudio { muted: muted.clone() }) as Arc<dyn kessl_client_core::audio::AudioOutput>);
             runtime.spawn(async move {
                 let res = session::run(cfg, sink.clone(), shutdown_rx, rtt_us, bridge, audio, None).await;
                 sink.send(UiEvent::Ended(res));
@@ -119,7 +122,7 @@ impl Client {
             let shared = shared.clone();
             std::thread::Builder::new().name("kessl-events".into()).spawn(move || follow(&shared, &ui_events))?
         };
-        Ok(Self { input, shared, shutdown, runtime: Some(runtime), session: Some(session), follower: Some(follower) })
+        Ok(Self { input, muted, shared, shutdown, runtime: Some(runtime), session: Some(session), follower: Some(follower) })
     }
 
     pub fn poll_events(&self) -> Option<String> {
@@ -142,6 +145,11 @@ impl Client {
             })
             .to_string(),
         )
+    }
+
+    /// Mutes the host's sound here, or plays it again.
+    pub fn set_muted(&self, muted: bool) {
+        self.muted.store(muted, Relaxed);
     }
 
     /// Asks the host for another bitrate (kbit/s).
@@ -205,6 +213,7 @@ fn follow(shared: &Shared, events: &std::sync::mpsc::Receiver<UiEvent>) {
                 shared.events.push(json!({ "type": "displayError", "display": display_id, "reason": reason }));
             }
             UiEvent::Displays(displays) => shared.events.push(json!({ "type": "displays", "displays": displays })),
+            UiEvent::GamepadRefused { .. } => {} // told by the input bridge
             UiEvent::Bitrate { .. } | UiEvent::Files(_) | UiEvent::File(_) | UiEvent::Control { .. } => {}
             UiEvent::Ended(res) => {
                 lock(&shared.decoder).take();

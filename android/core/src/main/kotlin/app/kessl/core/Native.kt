@@ -60,7 +60,7 @@ object Native {
         bitrateKbps: Int,
         maxFps: Int,
         input: Boolean,
-        audio: Boolean,
+        muted: Boolean,
         surface: Surface,
     ): Long
 
@@ -68,6 +68,7 @@ object Native {
     @JvmStatic external fun pollEvents(handle: Long): String?
     @JvmStatic external fun stats(handle: Long): String?
     @JvmStatic external fun setBitrate(handle: Long, kbps: Int)
+    @JvmStatic external fun setMuted(handle: Long, muted: Boolean)
     @JvmStatic external fun cursorPng(handle: Long): ByteArray?
     @JvmStatic external fun key(handle: Long, scancode: Int, pressed: Boolean)
     @JvmStatic external fun text(handle: Long, text: String)
@@ -83,6 +84,8 @@ object Native {
     /** Sticks -32768..32767 (Y down), triggers 0..32767. */
     @JvmStatic external fun gamepadAxis(handle: Long, id: Int, axis: Int, value: Int)
     @JvmStatic external fun linuxKeyToScancode(code: Int): Int
+    /** The computers this network shows, as JSON (null: cannot look). Blocks about 1.5 s. */
+    @JvmStatic external fun discover(): String?
     /** QR code modules row by row (true: dark), a square; throws IllegalArgumentException if too long. */
     @JvmStatic external fun qrCode(text: String): BooleanArray
 }

@@ -57,6 +57,8 @@ pub enum UiEvent {
     /// Adaptive bitrate: the video runs at `kbps` now (`max_kbps`: the chosen bitrate);
     /// `reason`: why it went down.
     Bitrate { kbps: u32, max_kbps: u32, reason: Option<String> },
+    /// The host cannot plug this computer's gamepad `id` (it lacks the driver).
+    GamepadRefused { id: u32 },
     /// The session is over (`Err`: why).
     Ended(Result<()>),
 }
@@ -103,14 +105,11 @@ pub async fn run(
     }
     let cc = match &cfg.target {
         crate::Target::Link(link) => kessl_net::endpoint::connect(link).await?,
+        crate::Target::Code(code) => kessl_net::endpoint::connect(&kessl_net::lan::find(code).await?).await?,
         crate::Target::Computer { server, token, computer_id } => {
             // KESSL_FORCE_RELAY: skip direct attempts (to test the relay)
             let force_relay = std::env::var_os("KESSL_FORCE_RELAY").is_some();
             kessl_net::rendezvous::connect_computer(server, token, *computer_id, force_relay, cfg.reports).await?
-        }
-        crate::Target::Code { server, code } => {
-            let force_relay = std::env::var_os("KESSL_FORCE_RELAY").is_some();
-            kessl_net::rendezvous::connect_code(server, code, force_relay).await?
         }
     };
     tracing::info!("connected to {}{}", cc.remote, if cc.relayed { " through the server's relay" } else { "" });
@@ -153,7 +152,7 @@ pub async fn run(
     let quality = quality.inspect(|slot| {
         let host_computer_id = match &cfg.target {
             crate::Target::Computer { computer_id, .. } => Some(*computer_id),
-            crate::Target::Link(_) | crate::Target::Code { .. } => None,
+            crate::Target::Link(_) | crate::Target::Code(_) => None,
         };
         let meta = quality::Meta {
             host_name: welcome.host_name.clone(),

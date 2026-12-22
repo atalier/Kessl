@@ -1,5 +1,6 @@
 //! Configuration, from environment variables (see `deploy/README.md`).
 
+use crate::db::Limits;
 use anyhow::{Context, Result};
 use std::net::SocketAddr;
 
@@ -23,8 +24,94 @@ pub struct Config {
     pub rendezvous_port: u16,
     /// Relay UDP ports (inclusive); None: no relaying.
     pub relay_ports: Option<(u16, u16)>,
-    /// Files offered for download (`KESSL_DOWNLOADS_DIR`); None: the default folder.
-    pub downloads_dir: Option<std::path::PathBuf>,
+    /// The mail server, when `KESSL_SMTP_URL` is set.
+    pub smtp: Option<SmtpConfig>,
+    /// Self-registration, when `KESSL_REGISTRATION` is on.
+    pub registration: Option<Registration>,
+    /// Who runs the server, for the privacy page (`KESSL_OPERATOR_NAME`, `KESSL_OPERATOR_CONTACT`).
+    pub operator_name: Option<String>,
+    pub operator_contact: Option<String>,
+    /// Keep the records French law requires of a service open to the public
+    /// (`KESSL_LEGAL_RECORDS`, on by default with registration): who connected from which address
+    /// and when, one year; the address of a deleted account, five years.
+    pub legal_records: bool,
+}
+
+/// How people register by themselves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Registration {
+    /// The limits of the accounts it creates.
+    pub limits: Limits,
+    /// An administrator approves each account (`KESSL_REGISTRATION=approval`).
+    pub approval: bool,
+}
+
+/// Where the server sends mail from.
+pub struct SmtpConfig {
+    /// `smtps://user:password@host[:port]`, `smtp://user:password@host:587?tls=required`
+    /// (never logged: it holds a password).
+    pub url: String,
+    /// The sender: `Kessl <noreply@example.org>`.
+    pub from: String,
+}
+
+impl SmtpConfig {
+    fn from_env() -> Result<Option<Self>> {
+        let Some(url) = var("KESSL_SMTP_URL") else { return Ok(None) };
+        let from = var("KESSL_SMTP_FROM").context("KESSL_SMTP_URL is set but not KESSL_SMTP_FROM (the sender)")?;
+        Ok(Some(Self { url, from }))
+    }
+}
+
+/// A limit from the environment: a number, or `unlimited`; `default` when not set.
+fn limit(name: &str, default: Option<i32>) -> Result<Option<i32>> {
+    let Some(value) = var(name) else { return Ok(default) };
+    parse_limit(&value).with_context(|| format!("{name} must be a number or unlimited, not {value}"))
+}
+
+fn parse_limit(value: &str) -> Result<Option<i32>> {
+    match value.to_lowercase().as_str() {
+        "unlimited" | "none" => Ok(None),
+        n => Ok(Some(n.parse::<u16>()?.into())),
+    }
+}
+
+/// A bitrate in Mbit/s from the environment, in kbit/s.
+fn mbps_limit(name: &str, default: Option<i32>) -> Result<Option<i32>> {
+    let Some(value) = var(name) else { return Ok(default) };
+    parse_mbps(&value).with_context(|| format!("{name} must be a bitrate in Mbit/s or unlimited, not {value}"))
+}
+
+fn parse_mbps(value: &str) -> Result<Option<i32>> {
+    if matches!(value.to_lowercase().as_str(), "unlimited" | "none") {
+        return Ok(None);
+    }
+    let mbps: f64 = value.parse()?;
+    if !(0.5..=100_000.0).contains(&mbps) {
+        anyhow::bail!("out of range (0.5 to 100000)");
+    }
+    Ok(Some((mbps * 1000.0).round() as i32))
+}
+
+/// `KESSL_REGISTRATION`: None (off), Some(false) (open), Some(true) (approved by an administrator).
+fn registration_mode(value: Option<&str>) -> Result<Option<bool>> {
+    match value.map(str::to_lowercase).as_deref() {
+        None | Some("0" | "false" | "no" | "off") => Ok(None),
+        Some("1" | "true" | "yes" | "on" | "open") => Ok(Some(false)),
+        Some("approval") => Ok(Some(true)),
+        Some(other) => anyhow::bail!("KESSL_REGISTRATION must be false, true or approval, not {other}"),
+    }
+}
+
+/// Self-registration, when it is on.
+fn registration() -> Result<Option<Registration>> {
+    let Some(approval) = registration_mode(var("KESSL_REGISTRATION").as_deref())? else { return Ok(None) };
+    let limits = Limits {
+        computers: limit("KESSL_REGISTRATION_COMPUTERS", Some(1))?,
+        relayed: limit("KESSL_REGISTRATION_RELAYED", Some(1))?,
+        relay_kbps: mbps_limit("KESSL_REGISTRATION_RELAY_MBPS", Some(10_000))?,
+    };
+    Ok(Some(Registration { limits, approval }))
 }
 
 fn port_range(s: &str) -> Result<Option<(u16, u16)>> {
@@ -107,6 +194,22 @@ impl Config {
         let rendezvous_bind: SocketAddr =
             rendezvous_bind.parse().with_context(|| format!("bad KESSL_RENDEZVOUS_BIND {rendezvous_bind}"))?;
         let relay_ports = var("KESSL_RELAY_PORTS").unwrap_or_else(|| "9422-9471".into());
+        let smtp = SmtpConfig::from_env()?;
+        let registration = registration()?;
+        if registration.is_some() && smtp.is_none() {
+            anyhow::bail!("KESSL_REGISTRATION needs a mail server to confirm addresses: set KESSL_SMTP_URL and KESSL_SMTP_FROM");
+        }
+        let (operator_name, operator_contact) = (var("KESSL_OPERATOR_NAME"), var("KESSL_OPERATOR_CONTACT"));
+        if registration.is_some() && (operator_name.is_none() || operator_contact.is_none()) {
+            anyhow::bail!(
+                "KESSL_REGISTRATION needs KESSL_OPERATOR_NAME and KESSL_OPERATOR_CONTACT: the privacy page tells \
+                 people who keeps their data and how to reach them"
+            );
+        }
+        let legal_records = match var("KESSL_LEGAL_RECORDS") {
+            Some(_) => flag("KESSL_LEGAL_RECORDS")?,
+            None => registration.is_some(),
+        };
         Ok(Self {
             rendezvous_bind,
             rendezvous_host: var("KESSL_RENDEZVOUS_HOST").unwrap_or(public_host),
@@ -121,11 +224,44 @@ impl Config {
             admin_email: var("KESSL_ADMIN_EMAIL").map(|e| e.to_lowercase()),
             admin_password: var("KESSL_ADMIN_PASSWORD"),
             oidc: OidcConfig::from_env()?,
-            downloads_dir: var("KESSL_DOWNLOADS_DIR").map(Into::into),
+            smtp,
+            registration,
+            operator_name,
+            operator_contact,
+            legal_records,
         })
     }
 
     pub fn secure_cookies(&self) -> bool {
         self.public_url.starts_with("https://")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limits() {
+        assert_eq!(parse_limit("1").unwrap(), Some(1));
+        assert_eq!(parse_limit("0").unwrap(), Some(0));
+        assert_eq!(parse_limit("Unlimited").unwrap(), None);
+        assert!(parse_limit("-1").is_err());
+        assert!(parse_limit("many").is_err());
+        assert_eq!(parse_mbps("10").unwrap(), Some(10_000));
+        assert_eq!(parse_mbps("2.5").unwrap(), Some(2_500));
+        assert_eq!(parse_mbps("unlimited").unwrap(), None);
+        assert!(parse_mbps("0").is_err());
+        assert!(parse_mbps("fast").is_err());
+    }
+
+    #[test]
+    fn registration_modes() {
+        assert_eq!(registration_mode(None).unwrap(), None);
+        assert_eq!(registration_mode(Some("off")).unwrap(), None);
+        assert_eq!(registration_mode(Some("true")).unwrap(), Some(false));
+        assert_eq!(registration_mode(Some("Open")).unwrap(), Some(false));
+        assert_eq!(registration_mode(Some("approval")).unwrap(), Some(true));
+        assert!(registration_mode(Some("maybe")).is_err());
     }
 }

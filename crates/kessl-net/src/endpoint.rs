@@ -137,7 +137,8 @@ pub fn pinned_client_config(fingerprint: &str, alpn: &[u8], transport: Transport
 }
 
 /// Accepts a QUIC connection and authenticates the guest with the kyproto token handshake:
-/// `authorize` checks the token (the share link's, or a one-time token from the server).
+/// `authorize` checks the token (a one-time token from the server, a one-time code's, or the
+/// share link's when the host accepts links).
 /// Also returns the QUIC connection under it, whose counters say what the link carries.
 pub async fn accept_guest(
     incoming: quinn::Incoming,
@@ -197,12 +198,7 @@ pub struct ClientConnection {
 }
 
 /// Connects to the host described by `link`: QUIC with certificate pinning, then kyproto auth.
-/// A link through a server goes through its rendezvous (hole punching, relay).
 pub async fn connect(link: &ShareLink) -> Result<ClientConnection> {
-    if link.via.is_some() {
-        let force_relay = std::env::var_os("KESSL_FORCE_RELAY").is_some();
-        return crate::rendezvous::connect_link(link, force_relay).await;
-    }
     let addr = tokio::net::lookup_host((link.host.as_str(), link.port))
         .await
         .with_context(|| format!("cannot resolve {}", link.host))?
@@ -224,7 +220,7 @@ pub async fn connect(link: &ShareLink) -> Result<ClientConnection> {
     let auth = kyproto::ClientAuth::new(&link.token).map_err(|e| anyhow!("{e}"))?;
     let conn = kyproto::Connection::connect_with_auth(quinn_conn.into(), &auth)
         .await
-        .context("authentication failed (wrong or revoked link?)")?;
+        .context("the host refused the link (revoked, or the host does not accept links)")?;
     Ok(ClientConnection { conn, remote: addr, relayed: false, session: None, _relay_binder: None, _endpoint: endpoint })
 }
 

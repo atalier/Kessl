@@ -97,7 +97,9 @@ async fn info(State(st): State<AppState>) -> Json<ServerInfo> {
         rendezvous_port: st.cfg.rendezvous_port,
         fingerprint: st.rdv.fingerprint.clone(),
         relay: st.rdv.relay_enabled(),
-        codes: true,
+        // older apps read it: one-time codes do not go through servers any more
+        codes: false,
+        presence: true,
     })
 }
 
@@ -181,17 +183,23 @@ async fn me(State(st): State<AppState>, auth: AppAuth) -> ApiResult<Me> {
 async fn computers(State(st): State<AppState>, auth: AppAuth) -> ApiResult<Computers> {
     db::touch_computer(&st.db, auth.computer.id).await?;
     let computers = db::computers_of(&st.db, auth.user.id).await?;
+    let shared = db::shared_with(&st.db, auth.user.id).await?;
+    let computer = |c: db::Computer, owner: Option<UserInfo>, co_owner: bool| Computer {
+        online: st.is_online(c.id),
+        // someone it is merely shared with is not told when the owner uses it
+        guests: if owner.is_none() || co_owner { st.rdv.guests(c.id) } else { 0 },
+        last_seen: c.last_seen_at.map(|t| t.timestamp()),
+        id: c.id,
+        name: c.name,
+        owner,
+        co_owner,
+    };
     Ok(Json(Computers {
         // TVs and phones cannot be connected to: not in the apps' lists
-        computers: computers
+        computers: computers.into_iter().filter(|c| c.can_host).map(|c| computer(c, None, false)).collect(),
+        shared: shared
             .into_iter()
-            .filter(|c| c.can_host)
-            .map(|c| Computer {
-                online: st.is_online(c.id),
-                last_seen: c.last_seen_at.map(|t| t.timestamp()),
-                id: c.id,
-                name: c.name,
-            })
+            .map(|s| computer(s.computer, Some(UserInfo { email: s.owner_email, name: s.owner_name }), s.co_owner))
             .collect(),
     }))
 }

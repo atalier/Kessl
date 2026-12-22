@@ -186,6 +186,11 @@ impl InputBridge for AndroidInput {
             self.events.push(serde_json::json!({ "type": "rumble", "id": id, "large": large_motor, "small": small_motor }));
             return;
         }
+        if let Payload::GamepadControl(GamepadControl::Unplug { id }) = pkt.payload {
+            tracing::warn!("the host cannot use gamepad {id} (it needs the ViGEmBus driver)");
+            self.events.push(serde_json::json!({ "type": "gamepadRefused", "id": id }));
+            return;
+        }
         if let Payload::Cursor(c) = pkt.payload {
             if c.visible {
                 // where the host pointer is (its hotspot, in host display pixels): the app

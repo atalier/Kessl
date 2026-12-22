@@ -52,6 +52,13 @@ the app handles `kessl://` links.
 adb shell "am start -a android.intent.action.VIEW -d 'kessl://192.168.1.20:9420/?k=…&fp=…' app.kessl.tv"
 ```
 
+Or with a one-time code (`kessl-cli host --code` on the computer), which the app looks for on
+the TV's network:
+
+```
+adb shell am start -n app.kessl.tv/.StreamActivity --es target 7KQ2-M9XD-4T
+```
+
 Its log: `adb logcat -s kessl`. With statistics shown (home screen, or the session menu)
 the app also logs them every 5 s. A host started with `KESSL_INPUT_DRY_RUN=1` logs the input it
 receives instead of injecting it.
@@ -77,7 +84,7 @@ local network.
 | Menu | right click | right click |
 | Channel/page up, down | scroll | scroll |
 | 0-9 | digit keys | digit keys |
-| Back | the session menu: keyboard, mode, right click, Esc, Windows key, Alt+Tab, Ctrl+Alt+Del, statistics, disconnect | same |
+| Back | the session menu: keyboard, mode, right click, Esc, Windows key, Alt+Tab, Ctrl+Alt+Del, mute, statistics, disconnect | same |
 
 Gamepads are **controllers** on the computer by default: each becomes a virtual Xbox 360 pad
 there (DualShock 4 for Sony's), buttons, sticks and triggers as they are, the game's vibration

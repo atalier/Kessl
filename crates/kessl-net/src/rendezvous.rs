@@ -1,6 +1,6 @@
 //! Connections through a kessl server (`kessl_proto::rendezvous`): the host's registration
 //! loop, and the guest's connection to one of its account's computers (hole punching, then the
-//! relay if no direct path works).
+//! relay if no direct path works). Only accounts connect through a server.
 
 use crate::endpoint::{ClientConnection, RawSender, client_endpoint, pinned_client_config, ring_constant_time_eq};
 use anyhow::{Context, Result, anyhow, bail};
@@ -11,7 +11,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 /// Time for direct connection attempts before asking for the relay.
 const DIRECT_TIMEOUT: Duration = Duration::from_millis(2500);
@@ -29,6 +29,22 @@ impl std::fmt::Display for Refused {
 }
 
 impl std::error::Error for Refused {}
+
+/// The server did not share this computer (its account shares as many as it may already): it
+/// may later, when another one stops.
+#[derive(Debug)]
+pub struct NotShared(pub String);
+
+impl std::fmt::Display for NotShared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotShared {}
+
+/// How often a computer the server did not share asks again.
+const NOT_SHARED_RETRY: Duration = Duration::from_secs(30);
 
 fn rendezvous_transport() -> TransportConfig {
     let mut t = TransportConfig::default();
@@ -130,21 +146,6 @@ impl Rendezvous {
             Ok(_) => bail!("unexpected answer from the server"),
             Err(_) => bail!("the server does not answer"),
         }
-    }
-
-    /// As a guest with a share link through the server (no account): asks for the host sharing
-    /// under `share`; its route comes next.
-    async fn connect_guest(endpoint: &Endpoint, server: SocketAddr, fingerprint: &str, share: &str, local: Vec<SocketAddr>) -> Result<Self> {
-        let guest = AppMsg::Guest {
-            share: share.to_string(),
-            local,
-            version: kessl_proto::PROTOCOL_VERSION,
-            app: Some(env!("CARGO_PKG_VERSION").to_string()),
-        };
-        let (conn, send, msgs) = open(endpoint, server, fingerprint, &guest).await?;
-        let nobody = UserInfo { email: String::new(), name: String::new() };
-        let public = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0);
-        Ok(Self { conn, send, msgs, server, computer_id: 0, user: nobody, public })
     }
 
     pub async fn send(&mut self, msg: &AppMsg) -> Result<()> {
@@ -250,6 +251,14 @@ struct Binding {
     binder: AbortOnDrop,
     claimed: Arc<AtomicBool>,
     since: Instant,
+    max_kbps: Option<u32>,
+}
+
+/// A guest that came through the relay: keep the binding while it is connected.
+pub struct RelayClaim {
+    pub binder: AbortOnDrop,
+    /// The relay drops traffic over this bitrate (the accounts' limit), kbit/s.
+    pub max_kbps: Option<u32>,
 }
 
 /// The host's relay bindings, until a guest arrives through them ([`RelayBinds::claim`]).
@@ -261,20 +270,20 @@ fn canonical(addr: SocketAddr) -> SocketAddr {
 }
 
 impl RelayBinds {
-    fn add(&self, relay: SocketAddr, binder: AbortOnDrop, claimed: Arc<AtomicBool>) {
+    fn add(&self, relay: SocketAddr, binder: AbortOnDrop, claimed: Arc<AtomicBool>, max_kbps: Option<u32>) {
         let mut binds = self.0.lock().unwrap();
         binds.retain(|b| b.since.elapsed() < Duration::from_secs(60)); // never claimed
-        binds.push(Binding { relay: canonical(relay), binder, claimed, since: Instant::now() });
+        binds.push(Binding { relay: canonical(relay), binder, claimed, since: Instant::now(), max_kbps });
     }
 
     /// A guest connected from `remote`: if that is a relay port, keeps binding to it while the
-    /// returned guard lives (drop it when the guest leaves).
-    pub fn claim(&self, remote: SocketAddr) -> Option<AbortOnDrop> {
+    /// returned claim lives (drop it when the guest leaves).
+    pub fn claim(&self, remote: SocketAddr) -> Option<RelayClaim> {
         let mut binds = self.0.lock().unwrap();
         let i = binds.iter().position(|b| b.relay == canonical(remote))?;
         let binding = binds.remove(i);
         binding.claimed.store(true, Ordering::Relaxed);
-        Some(binding.binder)
+        Some(RelayClaim { binder: binding.binder, max_kbps: binding.max_kbps })
     }
 }
 
@@ -285,8 +294,49 @@ pub enum HostLink {
     Online { email: String, public: SocketAddr },
     /// Not reachable through the server (retrying, unless signed out).
     Offline { reason: String, retrying: bool },
-    /// A guest is on its way.
-    Incoming { guest: String },
+    /// The server does not share this computer: `reason`, such as the account's limit of
+    /// computers shared at a time (asking again every 30 s).
+    NotShared { reason: String },
+    /// A guest is on its way: `guest`, its computer's name; `account`, when it is not this
+    /// computer's own account (the person at the screen accepted it).
+    Incoming { guest: String, account: Option<UserInfo> },
+}
+
+/// Another account asks to connect: the host asks the person at its screen.
+#[derive(Debug, Clone)]
+pub struct GuestRequest {
+    pub session: u64,
+    /// The guest's computer.
+    pub computer: String,
+    pub account: UserInfo,
+}
+
+/// Asks the person at the host's screen whether a guest of another account may connect: true
+/// if they accept. Resolves false when nobody answers (it should not take more than 30 s: the
+/// server gives up waiting soon after). Dropped when the guest gives up: stop asking then.
+#[derive(Clone)]
+pub struct Confirm(Arc<dyn Fn(GuestRequest) -> Answer + Send + Sync>);
+
+/// The answer of the person at the screen, on its way.
+type Answer = std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>;
+
+impl Confirm {
+    pub fn new<F>(ask: impl Fn(GuestRequest) -> F + Send + Sync + 'static) -> Self
+    where
+        F: std::future::Future<Output = bool> + Send + 'static,
+    {
+        Self(Arc::new(move |req| Box::pin(ask(req))))
+    }
+
+    fn ask(&self, req: GuestRequest) -> impl std::future::Future<Output = bool> + Send + 'static {
+        (self.0)(req)
+    }
+}
+
+impl std::fmt::Debug for Confirm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Confirm")
+    }
 }
 
 /// A host's registration with a server.
@@ -295,15 +345,26 @@ pub struct HostRegistration {
     pub app_token: String,
     /// Of the host certificate, given to guests.
     pub fingerprint: String,
-    /// Accept guests with a share link through the server, under this id ([`share_id`]).
-    pub share: Option<String>,
-    /// One-time codes: told to the server (when it routes them) as they change.
-    pub codes: Arc<CodeBook>,
     /// Guests of the account are announced with one-time tokens, added here.
     pub tokens: Arc<OneTimeTokens>,
     /// Relayed sessions' bindings, claimed when their guest connects.
     pub relays: Arc<RelayBinds>,
     pub events: Arc<dyn Fn(HostLink) + Send + Sync>,
+    /// How the host asks before letting in other accounts. None: it cannot ask, and the server
+    /// sends it only its own account's guests.
+    pub confirm: Option<Confirm>,
+    /// How many guests are connected.
+    pub guests: watch::Receiver<u32>,
+}
+
+/// A guest of another account, once the person at the screen answered.
+struct Answered {
+    session: u64,
+    accept: bool,
+    token: String,
+    computer: String,
+    account: UserInfo,
+    candidates: Vec<SocketAddr>,
 }
 
 /// Keeps the host registered with the server (reconnecting) until the task is dropped.
@@ -318,6 +379,13 @@ pub async fn host_loop(endpoint: Endpoint, raw: RawSender, reg: HostRegistration
             events(HostLink::Offline { reason: refused.to_string(), retrying: false });
             return;
         }
+        if let Some(not_shared) = err.downcast_ref::<NotShared>() {
+            tracing::warn!("the server does not share this computer: {not_shared} (asking again in {} s)", NOT_SHARED_RETRY.as_secs());
+            events(HostLink::NotShared { reason: not_shared.to_string() });
+            backoff = Duration::from_secs(1);
+            tokio::time::sleep(NOT_SHARED_RETRY).await;
+            continue;
+        }
         if started.elapsed() > Duration::from_secs(60) {
             backoff = Duration::from_secs(1);
         }
@@ -329,46 +397,96 @@ pub async fn host_loop(endpoint: Endpoint, raw: RawSender, reg: HostRegistration
 }
 
 async fn host_session(endpoint: &Endpoint, raw: &RawSender, reg: &HostRegistration) -> anyhow::Error {
-    let HostRegistration { server, app_token, fingerprint, share, codes, tokens, relays, events } = reg;
+    let HostRegistration { server, app_token, fingerprint, tokens, relays, events, confirm, guests } = reg;
     let result: Result<()> = async {
         let addr = resolve(server).await?;
         let mut rdv = Rendezvous::connect(endpoint, addr, &server.fingerprint, app_token).await?;
         let local = local_candidates(endpoint.local_addr()?.port());
-        rdv.send(&AppMsg::Host { fingerprint: fingerprint.clone(), local, share: share.clone() }).await?;
+        let host = AppMsg::Host { fingerprint: fingerprint.clone(), local, share: None, confirm: confirm.is_some() };
+        rdv.send(&host).await?;
+        // the server answers Welcome (every version), or why it does not share this computer
+        match tokio::time::timeout(Duration::from_secs(10), rdv.recv()).await {
+            Ok(Some(ServerMsg::Welcome { .. })) => {}
+            Ok(Some(ServerMsg::Error { message })) => return Err(NotShared(message).into()),
+            Ok(Some(other)) => bail!("unexpected answer from the server: {other:?}"),
+            Ok(None) => bail!("connection to the server lost"),
+            Err(_) => bail!("the server does not answer"),
+        }
         tracing::info!("shared through {} as {} (public address {})", server.rendezvous_host, rdv.user.email, rdv.public);
         events(HostLink::Online { email: rdv.user.email.clone(), public: rdv.public });
-        let mut code_changes = codes.changed.subscribe();
-        code_changes.mark_changed();
-        let mut sent_codes: Option<Vec<String>> = None;
-        // codes expire on their own: the list is checked now and then
-        let mut expiry = tokio::time::interval(Duration::from_secs(30));
+        // guests of other accounts being asked about (dropping a task stops asking)
+        let mut asking: std::collections::HashMap<u64, AbortOnDrop> = Default::default();
+        let (answered_tx, mut answered) = mpsc::unbounded_channel::<Answered>();
+        let mut guests = guests.clone();
+        // a new connection starts at none for the server
+        let count = *guests.borrow_and_update();
+        if server.presence && count > 0 {
+            rdv.send(&AppMsg::Guests { count }).await?;
+        }
         loop {
             let msg = tokio::select! {
+                Ok(()) = guests.changed(), if server.presence => {
+                    let count = *guests.borrow_and_update();
+                    rdv.send(&AppMsg::Guests { count }).await?;
+                    continue;
+                }
                 msg = rdv.recv() => match msg {
                     Some(msg) => msg,
                     None => break,
                 },
-                _ = code_changes.changed() => {
-                    sync_codes(&mut rdv, server, codes, &mut sent_codes).await?;
-                    continue;
-                }
-                _ = expiry.tick() => {
-                    sync_codes(&mut rdv, server, codes, &mut sent_codes).await?;
+                Some(a) = answered.recv() => {
+                    if asking.remove(&a.session).is_none() {
+                        continue; // cancelled meanwhile
+                    }
+                    if a.accept {
+                        tracing::info!("{} ({}) accepted, on {} (session {})", a.account.email, a.account.name, a.computer, a.session);
+                        // before the answer: the guest connects as soon as it has its route
+                        tokens.insert(a.token);
+                        events(HostLink::Incoming { guest: a.computer, account: Some(a.account) });
+                        tokio::spawn(punch(raw.clone(), a.candidates));
+                    } else {
+                        tracing::info!("{} refused (session {})", a.account.email, a.session);
+                    }
+                    rdv.send(&AppMsg::Answer { session: a.session, accept: a.accept }).await?;
                     continue;
                 }
             };
             match msg {
-                ServerMsg::Incoming { session, token, guest, candidates } => {
+                ServerMsg::Incoming { session, token, guest, candidates, account: Some(account) } => {
+                    let Some(confirm) = confirm else {
+                        // the server does not send these to hosts that cannot ask
+                        tracing::warn!("{} asks to connect, but this host cannot ask: refused", account.email);
+                        rdv.send(&AppMsg::Answer { session, accept: false }).await?;
+                        continue;
+                    };
+                    tracing::info!("{} ({}) asks to connect from {guest} (session {session})", account.email, account.name);
+                    let ask = confirm.ask(GuestRequest { session, computer: guest.clone(), account: account.clone() });
+                    let tx = answered_tx.clone();
+                    let task = tokio::spawn(async move {
+                        let accept = ask.await;
+                        let _ = tx.send(Answered { session, accept, token, computer: guest, account, candidates });
+                    });
+                    asking.insert(session, AbortOnDrop(task.abort_handle()));
+                }
+                ServerMsg::Cancelled { session } => {
+                    if asking.remove(&session).is_some() {
+                        tracing::info!("session {session}: the guest gave up");
+                    }
+                }
+                ServerMsg::Incoming { session, token, guest, candidates, account: None } => {
                     tracing::info!("{guest} is coming (session {session}, from {candidates:?})");
-                    tokens.insert(token); // none for a guest with the share link: it has the link's
-                    events(HostLink::Incoming { guest });
+                    tokens.insert(token);
+                    events(HostLink::Incoming { guest, account: None });
                     tokio::spawn(punch(raw.clone(), candidates));
                 }
-                ServerMsg::Relay { session, port, bind } => {
-                    tracing::info!("session {session} relayed by the server (port {port})");
+                ServerMsg::Relay { session, port, bind, max_kbps } => {
+                    match max_kbps {
+                        Some(kbps) => tracing::info!("session {session} relayed by the server (port {port}, up to {kbps} kbit/s)"),
+                        None => tracing::info!("session {session} relayed by the server (port {port})"),
+                    }
                     let relay = SocketAddr::new(addr.ip(), port);
                     let claimed = Arc::new(AtomicBool::new(false));
-                    relays.add(relay, spawn_binder(raw.clone(), relay, bind, claimed.clone()), claimed);
+                    relays.add(relay, spawn_binder(raw.clone(), relay, bind, claimed.clone()), claimed, max_kbps);
                 }
                 ServerMsg::Error { message } => tracing::warn!("server: {message}"),
                 ServerMsg::Welcome { .. } | ServerMsg::Route { .. } => {}
@@ -380,198 +498,13 @@ async fn host_session(endpoint: &Endpoint, raw: &RawSender, reg: &HostRegistrati
     result.err().unwrap_or_else(|| anyhow!("connection to the server lost"))
 }
 
-/// The id under which a host shares its link through a server: a hash of the link's token, so
-/// the server can route guests without learning the token, and a new token makes a new id.
-pub fn share_id(token: &str) -> String {
+/// An id of a host's access token that does not reveal it: tells whether two identities hold the
+/// same token (the service's host and a user's own identity).
+pub fn token_id(token: &str) -> String {
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
     ctx.update(b"kessl share id\0");
     ctx.update(token.as_bytes());
     hex::encode(&ctx.finish().as_ref()[..16])
-}
-
-/// The share link through `server` for a host whose direct link is `direct`.
-pub fn server_link(server: &ServerInfo, direct: &kessl_proto::link::ShareLink) -> kessl_proto::link::ShareLink {
-    kessl_proto::link::ShareLink {
-        host: server.rendezvous_host.clone(),
-        port: server.rendezvous_port,
-        token: direct.token.clone(),
-        fingerprint: direct.fingerprint.clone(),
-        via: Some(kessl_proto::link::Via { server_fingerprint: server.fingerprint.clone(), share: share_id(&direct.token) }),
-    }
-}
-
-/// Connects with a share link through a server (no account): route from the server, hole
-/// punching and direct attempts, then the relay; authenticated with the link's token.
-pub async fn connect_link(link: &kessl_proto::link::ShareLink, force_relay: bool) -> Result<ClientConnection> {
-    let via = link.via.as_ref().context("not a link through a server")?;
-    let server = ServerInfo {
-        rendezvous_host: link.host.clone(),
-        rendezvous_port: link.port,
-        fingerprint: via.server_fingerprint.clone(),
-        relay: true, // the server says if it does not
-        codes: false,
-    };
-    let auth = GuestAuth::Link { token: link.token.clone(), fingerprint: link.fingerprint.clone() };
-    connect_routed(&server, &via.share, auth, force_relay).await
-}
-
-/// Connects with a one-time code a host gave (through `server`, no account needed).
-pub async fn connect_code(server: &ServerInfo, code: &str, force_relay: bool) -> Result<ClientConnection> {
-    let code = normalize_code(code).context("this is not a Kessl code (10 letters and digits)")?;
-    connect_routed(server, &code_share(&code), GuestAuth::Code(code), force_relay)
-        .await
-        .map_err(|e| {
-            if format!("{e:#}").contains("not shared through the server") {
-                anyhow!("this code is not valid (any more): ask for a new one")
-            } else {
-                e
-            }
-        })
-}
-
-/// How a guest routed by share id authenticates.
-enum GuestAuth {
-    /// A share link: its token, to the host whose certificate it pins.
-    Link { token: String, fingerprint: String },
-    /// A one-time code: a token bound to the host certificate the server names (the code is
-    /// never sent).
-    Code(String),
-}
-
-async fn connect_routed(server: &ServerInfo, share: &str, auth: GuestAuth, force_relay: bool) -> Result<ClientConnection> {
-    let addr = resolve(server).await?;
-    let (endpoint, raw) = client_endpoint()?;
-    let local = local_candidates(endpoint.local_addr()?.port());
-    let mut rdv = Rendezvous::connect_guest(&endpoint, addr, &server.fingerprint, share, local).await?;
-    let (session, _, fingerprint, host_name, candidates) = await_route(&mut rdv).await?;
-    let token = match &auth {
-        GuestAuth::Link { token, fingerprint: pinned } => {
-            if !ring_constant_time_eq(fingerprint.as_bytes(), pinned.as_bytes()) {
-                // the host certificate is pinned from the link either way; say it plainly
-                bail!("the server sent this link to another computer than the one that shared it");
-            }
-            token.clone()
-        }
-        GuestAuth::Code(code) => code_token(code, &fingerprint),
-    };
-    tracing::info!("{host_name} (session {session}, through {}) at {candidates:?}", server.rendezvous_host);
-    let started = Instant::now();
-    let attempt = reach_host(&endpoint, &raw, &mut rdv, server, addr, session, &token, &fingerprint, &host_name, candidates, force_relay).await;
-    // a guest without an account reports how it went too: it is the server's journal, not
-    // the app's reports (the server sees the connection either way)
-    finish(rdv, endpoint, session, &host_name, started, attempt, true).await
-}
-
-/// One-time codes stay valid this long (and work once).
-pub const CODE_LIFETIME: Duration = Duration::from_secs(600);
-/// Crockford's base 32: no I, L, O, U (read as 1, 1, 0, V).
-const CODE_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-const CODE_LEN: usize = 10;
-
-/// A new one-time code: 50 random bits, shown as `XXXX-XXXX-XX`.
-pub fn new_code() -> String {
-    use ring::rand::SecureRandom;
-    let mut bytes = [0u8; CODE_LEN];
-    ring::rand::SystemRandom::new().fill(&mut bytes).expect("system random");
-    let code: String = bytes.iter().map(|b| CODE_ALPHABET[(b & 31) as usize] as char).collect();
-    format_code(&code)
-}
-
-/// `XXXXXXXXXX` as `XXXX-XXXX-XX`.
-pub fn format_code(code: &str) -> String {
-    format!("{}-{}-{}", &code[..4], &code[4..8], &code[8..])
-}
-
-/// A code as typed (any case, dashes and spaces, O for 0...): its 10 characters, or None.
-pub fn normalize_code(input: &str) -> Option<String> {
-    let code: String = input
-        .chars()
-        .filter(|c| !matches!(c, '-' | ' ' | '\u{a0}'))
-        .map(|c| match c.to_ascii_uppercase() {
-            'O' => '0',
-            'I' | 'L' => '1',
-            'U' => 'V',
-            c => c,
-        })
-        .collect();
-    (code.len() == CODE_LEN && code.bytes().all(|b| CODE_ALPHABET.contains(&b))).then_some(code)
-}
-
-/// The share id a code is routed by (the server never learns the code).
-pub fn code_share(code: &str) -> String {
-    share_id(&format!("one-time code {code}"))
-}
-
-/// What a guest sends the host for `code`: bound to the host certificate it sees, so a server
-/// in the middle (another certificate) could not use it with the real host.
-pub fn code_token(code: &str, host_fingerprint: &str) -> String {
-    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
-    ctx.update(b"kessl code token\0");
-    ctx.update(code.as_bytes());
-    ctx.update(b"\0");
-    ctx.update(host_fingerprint.to_ascii_lowercase().as_bytes());
-    hex::encode(ctx.finish().as_ref())
-}
-
-/// A host's one-time codes: made on demand, each valid once for [`CODE_LIFETIME`].
-pub struct CodeBook {
-    codes: Mutex<Vec<(String, Instant)>>,
-    changed: tokio::sync::watch::Sender<()>,
-}
-
-impl std::fmt::Debug for CodeBook {
-    // no codes in logs
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "CodeBook({} codes)", self.codes.lock().unwrap().len())
-    }
-}
-
-impl Default for CodeBook {
-    fn default() -> Self {
-        Self { codes: Mutex::default(), changed: tokio::sync::watch::channel(()).0 }
-    }
-}
-
-impl CodeBook {
-    /// A new code (shown as `XXXX-XXXX-XX`), valid once for [`CODE_LIFETIME`].
-    pub fn create(&self) -> String {
-        let shown = new_code();
-        let code = normalize_code(&shown).expect("a code we made");
-        let mut codes = self.codes.lock().unwrap();
-        codes.retain(|(_, at)| at.elapsed() < CODE_LIFETIME);
-        codes.push((code, Instant::now()));
-        drop(codes);
-        self.changed.send_replace(());
-        shown
-    }
-
-    /// Ends every code not used yet.
-    pub fn revoke_all(&self) {
-        self.codes.lock().unwrap().clear();
-        self.changed.send_replace(());
-    }
-
-    /// The share ids of the valid codes.
-    fn shares(&self) -> Vec<String> {
-        let mut codes = self.codes.lock().unwrap();
-        codes.retain(|(_, at)| at.elapsed() < CODE_LIFETIME);
-        codes.iter().map(|(c, _)| code_share(c)).collect()
-    }
-
-    /// True (once) if `token` is a guest's proof of a valid code, for the host certificate
-    /// `fingerprint`.
-    pub fn take(&self, token: &str, fingerprint: &str) -> bool {
-        let mut codes = self.codes.lock().unwrap();
-        codes.retain(|(_, at)| at.elapsed() < CODE_LIFETIME);
-        let Some(i) = codes.iter().position(|(c, _)| ring_constant_time_eq(code_token(c, fingerprint).as_bytes(), token.as_bytes()))
-        else {
-            return false;
-        };
-        codes.remove(i);
-        drop(codes);
-        self.changed.send_replace(());
-        true
-    }
 }
 
 async fn await_route(rdv: &mut Rendezvous) -> Result<(u64, String, String, String, Vec<SocketAddr>)> {
@@ -619,24 +552,6 @@ async fn finish(
             Err(e)
         }
     }
-}
-
-/// Tells the server the host's valid one-time codes, if they changed (and it routes codes).
-async fn sync_codes(rdv: &mut Rendezvous, server: &ServerInfo, codes: &CodeBook, sent: &mut Option<Vec<String>>) -> Result<()> {
-    let shares = codes.shares();
-    if sent.as_ref() == Some(&shares) {
-        return Ok(());
-    }
-    if !server.codes {
-        if !shares.is_empty() {
-            tracing::warn!("this Kessl server does not route one-time codes (it needs an update)");
-        }
-        *sent = Some(shares);
-        return Ok(());
-    }
-    rdv.send(&AppMsg::Codes { shares: shares.clone() }).await?;
-    *sent = Some(shares);
-    Ok(())
 }
 
 /// Connects to a computer of the account: route from the server, hole punching and direct
@@ -754,31 +669,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn codes() {
-        let shown = new_code();
-        assert_eq!(shown.len(), 12);
-        let code = normalize_code(&shown).unwrap();
-        assert_eq!(normalize_code(&shown.to_lowercase().replace('-', " ")).as_deref(), Some(code.as_str()));
-        assert_eq!(normalize_code("o1il-uvwx-yz").as_deref(), Some("0111VVWXYZ"));
-        assert_eq!(normalize_code("abc"), None);
-        let book = CodeBook::default();
-        let shown = book.create();
-        let code = normalize_code(&shown).unwrap();
-        let fp = "ab".repeat(32);
-        assert_eq!(book.shares(), vec![code_share(&code)]);
-        assert!(!book.take(&code_token(&code, &"cd".repeat(32)), &fp), "bound to the certificate");
-        assert!(!book.take(&code, &fp), "the code itself is not the token");
-        assert!(book.take(&code_token(&code, &fp), &fp));
-        assert!(!book.take(&code_token(&code, &fp), &fp), "once");
-        assert!(book.shares().is_empty());
-    }
-
-    #[test]
-    fn share_ids() {
-        let id = share_id("secret");
+    fn token_ids() {
+        let id = token_id("secret");
         assert_eq!(id.len(), 32);
-        assert_eq!(id, share_id("secret"));
-        assert_ne!(id, share_id("secret2"));
+        assert_eq!(id, token_id("secret"));
+        assert_ne!(id, token_id("secret2"));
         assert!(!id.contains("secret"));
     }
 

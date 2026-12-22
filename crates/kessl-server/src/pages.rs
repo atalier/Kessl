@@ -1,9 +1,12 @@
-//! HTML pages (server-rendered, no script: the Content-Security-Policy forbids it, except the
-//! join page's own).
+//! HTML pages (server-rendered, no script: the Content-Security-Policy forbids it).
 
 use crate::auth::Session;
-use crate::db::{Attempt, AttemptStats, Computer, DeviceLogin, SessionReportRow, SessionStats, User};
-use crate::downloads::Download;
+use crate::db::{
+    AllowedUser, Attempt, AttemptStats, Computer, DeviceLogin, Limits, Member, Organisation, OrganisationSummary, Registration,
+    Role, SessionReportRow, SessionStats, SharedComputer, User,
+};
+use crate::config;
+use crate::downloads;
 use kessl_proto::server::{QualityPoint, SessionReport, Summary};
 use chrono::{DateTime, Utc};
 use maud::{DOCTYPE, Markup, html};
@@ -28,6 +31,7 @@ fn page(title: &str, session: Option<&Session>, body: Markup) -> Markup {
                         a.brand href="/" { "Kessl" }
                         nav {
                             a href="/" { "Computers" }
+                            a href="/organisations" { "Organisations" }
                             @if s.user.is_admin {
                                 a href="/admin/users" { "Users" }
                                 a href="/admin/connections" { "Connections" }
@@ -48,7 +52,8 @@ fn page(title: &str, session: Option<&Session>, body: Markup) -> Markup {
                 // AGPL section 13: users of the server can get its source
                 footer.version {
                     "Kessl server " (crate::VERSION) " · "
-                    a href="https://github.com/atalier/kessl" { "Source code" } " (AGPL-3.0)"
+                    a href="https://github.com/atalier/kessl" { "Source code" } " (AGPL-3.0) · "
+                    a href="/privacy" { "Privacy" }
                 }
             }
         }
@@ -66,6 +71,38 @@ fn csrf(s: &Session) -> Markup {
     html! { input type="hidden" name="csrf" value=(s.csrf); }
 }
 
+/// A limit for people: a number, or "unlimited".
+fn limit_text(limit: Option<i32>) -> String {
+    limit.map_or_else(|| "unlimited".into(), |n| n.to_string())
+}
+
+/// A bitrate limit in Mbit/s, for the form: "10", "2.5", or empty (unlimited).
+fn mbps_value(kbps: Option<i32>) -> String {
+    match kbps {
+        None => String::new(),
+        Some(k) if k % 1000 == 0 => (k / 1000).to_string(),
+        Some(k) => format!("{:.1}", f64::from(k) / 1000.0),
+    }
+}
+
+fn mbps_text(kbps: Option<i32>) -> String {
+    match kbps {
+        None => "unlimited".into(),
+        k => format!("{} Mbit/s per connection", mbps_value(k)),
+    }
+}
+
+/// An account's limits, as facts.
+fn limit_facts(l: &Limits) -> Markup {
+    html! {
+        dl.facts {
+            dt { "Computers shared at a time" } dd { (limit_text(l.computers)) }
+            dt { "Relayed connections at a time" } dd { (limit_text(l.relayed)) }
+            dt { "Relayed bitrate" } dd { (mbps_text(l.relay_kbps)) }
+        }
+    }
+}
+
 fn sign_in_methods(u: &User) -> &'static str {
     match (u.password_hash.is_some(), u.oidc_subject.is_some()) {
         (true, true) => "Password, single sign-on",
@@ -75,32 +112,19 @@ fn sign_in_methods(u: &User) -> &'static str {
     }
 }
 
-/// Opens a share link in the app (`/join#kessl://…`, see `static/join.js`), or offers the app.
-pub fn join(downloads: &[Download]) -> Markup {
+/// Where an old web link to a share link through this server leads: links through a server
+/// are no longer accepted; how to connect instead, and the app.
+pub fn join() -> Markup {
     page(
-        "Join",
+        "Link no longer accepted",
         None,
         html! {
             div.auth {
-                h1 { "Join a Kessl session" }
-                p { "Someone shared their computer with you." }
-                a.button.primary #open href="#" { "Open in Kessl" }
-                p.notice.error #missing hidden { "This link is incomplete: ask for the whole link again." }
-                div #after hidden {
-                    p.muted { "If your browser asks, allow it to open Kessl. Nothing happened? Get the app, start it once, then click Open in Kessl again." }
-                }
-                @for d in downloads {
-                    div.download {
-                        a.button href=(d.url()) { "Download " (d.name) }
-                        span.muted { (megabytes(d.content.len() as i64)) }
-                    }
-                }
-                @if !downloads.is_empty() {
-                    p.muted.small { "Windows may say it protected your PC, as the app is not signed: choose More info, then Run anyway." }
-                }
-                p.muted.small { "No account and no setup needed. The session is encrypted end to end: this server cannot see it." }
+                h1 { "This link no longer works" }
+                p { "To keep computers safe, Kessl no longer lets anyone holding a link connect through this server. Only accounts do." }
+                p.muted { "If this is your computer: sign Kessl in to this server with your account, on both computers. Otherwise, ask the computer's owner how they want to let you in." }
+                a.button href=(downloads::windows()) { "Download Kessl for Windows" }
             }
-            script src="/static/join.js" {}
         },
     )
 }
@@ -119,7 +143,7 @@ pub fn error(title: &str, message: &str) -> Markup {
     )
 }
 
-pub fn login(sso: Option<&str>, error: Option<&str>, email: &str, next: &str) -> Markup {
+pub fn login(sso: Option<&str>, register: bool, error: Option<&str>, email: &str, next: &str) -> Markup {
     let sso_url = match next {
         "" | "/" => "/login/sso".to_string(),
         n => format!("/login/sso?next={}", url::form_urlencoded::byte_serialize(n.as_bytes()).collect::<String>()),
@@ -142,6 +166,114 @@ pub fn login(sso: Option<&str>, error: Option<&str>, email: &str, next: &str) ->
                     label { "Password" input type="password" name="password" required autocomplete="current-password"; }
                     @if sso.is_some() { button type="submit" { "Sign in" } } @else { button.primary type="submit" { "Sign in" } }
                 }
+                @if register {
+                    p.muted { "No account? " a href="/register" { "Create one" } }
+                }
+            }
+        },
+    )
+}
+
+/// Values of the registration form, kept when it is shown again with an error.
+#[derive(Default)]
+pub struct RegisterValues<'a> {
+    pub email: &'a str,
+    pub name: &'a str,
+}
+
+pub fn register(error: Option<&str>, form: &RegisterValues, approval: bool) -> Markup {
+    page(
+        "Create an account",
+        None,
+        html! {
+            div.auth {
+                h1 { "Create an account" }
+                p.muted { "Share your computers and connect to them from anywhere." }
+                (notice(None, error))
+                form.stack method="post" action="/register" {
+                    label { "Email" input type="email" name="email" value=(form.email) required autofocus maxlength="254" autocomplete="email"; }
+                    label { "Name" input type="text" name="name" value=(form.name) required maxlength="100" autocomplete="name"; }
+                    label { "Password" input type="password" name="password" required minlength="8" autocomplete="new-password"; }
+                    label { "Password again" input type="password" name="confirm" required minlength="8" autocomplete="new-password"; }
+                    button.primary type="submit" { "Create my account" }
+                }
+                @if approval {
+                    p.muted.small { "A link is sent to this address to confirm it; the server's administrator then \
+                                     approves the account." }
+                } @else {
+                    p.muted.small { "A link is sent to this address: the account is created when you open it." }
+                }
+                p.muted.small { "What the server keeps about you, and for how long: " a href="/privacy" { "privacy" } "." }
+                p.muted { "Have an account? " a href="/login" { "Sign in" } }
+            }
+        },
+    )
+}
+
+pub fn register_sent(email: &str) -> Markup {
+    page(
+        "Check your inbox",
+        None,
+        html! {
+            div.auth {
+                h1 { "Check your inbox" }
+                p { "A link was sent to " strong { (email) } ". Open it within 24 hours to create your account." }
+                p.muted { "Nothing came? Look in the spam folder, or " a href="/register" { "start again" } "." }
+            }
+        },
+    )
+}
+
+pub fn register_confirm(r: &Registration, token: &str, approval: bool) -> Markup {
+    page(
+        "Confirm your account",
+        None,
+        html! {
+            div.auth {
+                h1 { "Confirm your account" }
+                @if approval {
+                    p.muted { "Confirm the address: the server's administrator then approves the account." }
+                } @else {
+                    p.muted { "Your address is confirmed: create the account to sign in." }
+                }
+                div.card {
+                    dl.facts {
+                        dt { "Email" } dd { (r.email) }
+                        dt { "Name" } dd { (r.name) }
+                    }
+                }
+                form method="post" action=(format!("/register/{token}")) {
+                    button.primary.wide type="submit" { @if approval { "Confirm my address" } @else { "Create my account" } }
+                }
+            }
+        },
+    )
+}
+
+pub fn register_waiting(email: &str) -> Markup {
+    page(
+        "Waiting for approval",
+        None,
+        html! {
+            div.auth {
+                h1 { "Waiting for approval" }
+                p { "Your address is confirmed. The server's administrator approves each account: a mail goes to "
+                    strong { (email) } " once they answer." }
+                p.muted { "Unanswered, the request is dropped in 30 days." }
+            }
+        },
+    )
+}
+
+pub fn register_link_invalid() -> Markup {
+    page(
+        "Link expired",
+        None,
+        html! {
+            div.auth {
+                h1 { "Link expired" }
+                p { "This link has expired, or the account was created with it already." }
+                p { a href="/login" { "Sign in" } " · " a href="/register" { "Create an account" } }
             }
         },
     )
@@ -158,37 +290,20 @@ fn ago(t: &Option<DateTime<Utc>>) -> String {
     }
 }
 
-/// The app, on the home page.
-pub struct AppDownloads<'a> {
-    pub files: &'a [Download],
-    /// The address to sign in to this server with, in the app.
-    pub server_url: &'a str,
-}
-
-fn app_downloads(s: &Session, app: &AppDownloads) -> Markup {
+/// The app, on the home page. `server_url`: the address to sign in to this server with.
+fn get_the_app(server_url: &str) -> Markup {
     html! {
-        @if !app.files.is_empty() {
-            h2 { "Get the app" }
-            div.card {
-                @for d in app.files {
-                    div.download {
-                        a.button.primary href=(d.url()) { "Download " (d.name) }
-                        span.muted { (megabytes(d.content.len() as i64)) }
-                    }
-                    p.muted.small.hash { "SHA-256 " code { (d.sha256) } }
-                }
-                p.muted {
-                    "Start " code { "kessl.exe" } ". To reach your computers from it, sign in to this server in the \
-                     app (Account, then Sign in) with the address " code { (app.server_url) } "."
-                }
-                p.muted { "Windows may say it protected your PC, as the app is not signed: choose More info, then Run anyway." }
-                p.muted { "The link works without signing in: you can send it to someone you trust." }
+        h2 { "Get the app" }
+        div.card {
+            div.download {
+                a.button.primary href=(downloads::windows()) { "Download for Windows" }
+                a href=(downloads::all()) { "Android TV and other downloads" }
             }
-        } @else if s.user.is_admin {
             p.muted {
-                "No app to download here (only administrators see this): the server image of a release holds it, or \
-                 set KESSL_DOWNLOADS_DIR (see the server's README)."
+                "To reach your computers from the app, sign in to this server in it, with the address "
+                code { (server_url) } "."
             }
+            p.muted { "Windows may say it protected your PC, as the app is not signed: choose More info, then Run anyway." }
         }
     }
 }
@@ -196,8 +311,9 @@ fn app_downloads(s: &Session, app: &AppDownloads) -> Markup {
 pub fn dashboard(
     s: &Session,
     computers: &[Computer],
+    shared: &[SharedComputer],
     online: impl Fn(i64) -> bool,
-    app: &AppDownloads,
+    server_url: &str,
     ok: Option<&str>,
 ) -> Markup {
     page(
@@ -218,7 +334,10 @@ pub fn dashboard(
                         tbody {
                             @for c in computers {
                                 tr {
-                                    td { (c.name) }
+                                    td {
+                                        @if c.can_host { a href=(format!("/computers/{}", c.id)) { (c.name) } }
+                                        @else { (c.name) }
+                                    }
                                     td {
                                         @if !c.can_host { span.muted { "TV / phone (connects only)" } }
                                         @else if online(c.id) { span.badge.ok { "Shared" } } @else { span.muted { "Offline" } }
@@ -236,9 +355,320 @@ pub fn dashboard(
                         }
                     }
                 }
-                p.muted { "Signing a computer out stops its app from reaching your account until it signs in again." }
+                p.muted {
+                    "Open a computer to choose who it is shared with. Signing a computer out stops its app from \
+                     reaching your account until it signs in again."
+                }
             }
-            (app_downloads(s, app))
+            @if !shared.is_empty() {
+                h2 { "Shared with you" }
+                div.card.flush {
+                    table {
+                        thead { tr { th { "Name" } th { "Owner" } th { "Status" } th { "Last seen" } } }
+                        tbody {
+                            @for c in shared {
+                                tr {
+                                    td { (c.computer.name) }
+                                    td { (c.owner_name) " " span.muted { (c.owner_email) } }
+                                    td {
+                                        @if online(c.computer.id) { span.badge.ok { "Shared" } } @else { span.muted { "Offline" } }
+                                    }
+                                    td.muted { (ago(&c.computer.last_seen_at)) }
+                                }
+                            }
+                        }
+                    }
+                }
+                p.muted {
+                    "Connect from the Kessl app: the person at the computer's screen accepts each session, unless you \
+                     own an organisation it is shared with."
+                }
+            }
+            (get_the_app(server_url))
+        },
+    )
+}
+
+/// What the page of one of the user's computers shows.
+pub struct ComputerPage<'a> {
+    pub computer: &'a Computer,
+    pub online: bool,
+    pub people: &'a [AllowedUser],
+    /// The organisations it is shared with.
+    pub organisations: &'a [Organisation],
+    /// The user's other organisations: it can be shared with them.
+    pub choices: &'a [OrganisationSummary],
+}
+
+/// One of the user's computers and who it is shared with.
+pub fn computer(s: &Session, v: &ComputerPage, ok: Option<&str>, error: Option<&str>, email: &str) -> Markup {
+    let c = v.computer;
+    let base = format!("/computers/{}", c.id);
+    page(
+        &c.name,
+        Some(s),
+        html! {
+            p.crumbs { a href="/" { "Computers" } " / " (c.name) }
+            h1 { (c.name) }
+            (notice(ok, error))
+            div.card {
+                dl.facts {
+                    dt { "Status" } dd { @if v.online { span.badge.ok { "Shared" } } @else { span.muted { "Offline" } } }
+                    dt { "Last seen" } dd { (ago(&c.last_seen_at)) }
+                    dt { "Signed in" } dd { (date(&c.created_at)) }
+                }
+            }
+            div.card {
+                h2 { "Shared with" }
+                p.muted {
+                    "They connect from their own account. Someone at the screen accepts each session, except for an \
+                     organisation's owners."
+                }
+                @if v.people.is_empty() && v.organisations.is_empty() {
+                    p { "Nobody." }
+                }
+                @if !v.people.is_empty() {
+                    table {
+                        thead { tr { th { "Name" } th { "Email" } th { "Added" } th {} } }
+                        tbody {
+                            @for p in v.people {
+                                tr {
+                                    td { (p.name) }
+                                    td { (p.email) }
+                                    td.muted { (date(&p.added_at)) }
+                                    td.actions {
+                                        form method="post" action=(format!("{base}/people/{}/remove", p.user_id)) {
+                                            (csrf(s))
+                                            button.link type="submit" { "Remove" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                @if !v.organisations.is_empty() {
+                    table {
+                        thead { tr { th { "Organisation" } th {} } }
+                        tbody {
+                            @for o in v.organisations {
+                                tr {
+                                    td { a href=(format!("/organisations/{}", o.id)) { (o.name) } }
+                                    td.actions {
+                                        form method="post" action=(format!("{base}/organisations/{}/remove", o.id)) {
+                                            (csrf(s))
+                                            button.link type="submit" { "Remove" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                @if !v.people.is_empty() || !v.organisations.is_empty() {
+                    p.muted { "Removing someone does not end a session already started." }
+                }
+                form.stack method="post" action=(format!("{base}/people")) {
+                    (csrf(s))
+                    label { "Email of their account on this server" input type="email" name="email" value=(email) required; }
+                    button.primary type="submit" { "Let them connect" }
+                }
+                @if !v.choices.is_empty() {
+                    form.stack method="post" action=(format!("{base}/organisations")) {
+                        (csrf(s))
+                        label {
+                            "Organisation"
+                            select name="organisation" {
+                                @for o in v.choices { option value=(o.id) { (o.name) } }
+                            }
+                        }
+                        button type="submit" { "Share with it" }
+                    }
+                }
+            }
+        },
+    )
+}
+
+fn role_name(role: Option<Role>) -> &'static str {
+    match role {
+        Some(Role::Owner) => "Owner",
+        Some(Role::Member) => "Member",
+        None => "—",
+    }
+}
+
+/// The user's organisations (every one, for administrators), and creating one.
+pub fn organisations(s: &Session, list: &[OrganisationSummary], ok: Option<&str>, error: Option<&str>, name: &str) -> Markup {
+    page(
+        "Organisations",
+        Some(s),
+        html! {
+            h1 { "Organisations" }
+            (notice(ok, error))
+            @if list.is_empty() {
+                p.muted { "You are in no organisation." }
+            } @else {
+                div.card.flush {
+                    table {
+                        thead { tr { th { "Name" } th { "Your role" } th { "Members" } th { "Computers" } } }
+                        tbody {
+                            @for o in list {
+                                tr {
+                                    td { a href=(format!("/organisations/{}", o.id)) { (o.name) } }
+                                    td { (role_name(o.role())) }
+                                    td { (o.members) }
+                                    td { (o.computers) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            div.card {
+                h2 { "Create an organisation" }
+                p.muted { "You become its owner. Owners add people and connect to its computers without asking." }
+                form.stack method="post" action="/organisations" {
+                    (csrf(s))
+                    label { "Name" input type="text" name="name" value=(name) required maxlength="100"; }
+                    button.primary type="submit" { "Create" }
+                }
+            }
+        },
+    )
+}
+
+/// What an organisation's page shows.
+pub struct OrganisationPage<'a> {
+    pub organisation: &'a Organisation,
+    /// The user's role (None: an administrator who is not a member).
+    pub role: Option<Role>,
+    /// An owner, or an administrator.
+    pub manage: bool,
+    pub members: &'a [Member],
+    pub computers: &'a [SharedComputer],
+}
+
+pub fn organisation(
+    s: &Session,
+    v: &OrganisationPage,
+    online: impl Fn(i64) -> bool,
+    ok: Option<&str>,
+    error: Option<&str>,
+    email: &str,
+) -> Markup {
+    let o = v.organisation;
+    let base = format!("/organisations/{}", o.id);
+    page(
+        &o.name,
+        Some(s),
+        html! {
+            p.crumbs { a href="/organisations" { "Organisations" } " / " (o.name) }
+            h1 { (o.name) }
+            (notice(ok, error))
+            div.card {
+                h2 { "Members" }
+                p.muted { "Owners manage the organisation and connect without asking. Members wait for someone at the screen to accept." }
+                table {
+                    thead { tr { th { "Name" } th { "Email" } th { "Role" } th { "Added" } @if v.manage { th {} } } }
+                    tbody {
+                        @for m in v.members {
+                            tr {
+                                td { (m.name) @if m.user_id == s.user.id { " " span.muted { "(you)" } } }
+                                td { (m.email) }
+                                td { (role_name(Some(m.role()))) }
+                                td.muted { (date(&m.added_at)) }
+                                @if v.manage {
+                                    td.actions {
+                                        form method="post" action=(format!("{base}/members/{}/role", m.user_id)) {
+                                            (csrf(s))
+                                            @if m.role() == Role::Owner {
+                                                input type="hidden" name="role" value="member";
+                                                button.link type="submit" { "Make member" }
+                                            } @else {
+                                                input type="hidden" name="role" value="owner";
+                                                button.link type="submit" { "Make owner" }
+                                            }
+                                        }
+                                        @if m.user_id != s.user.id {
+                                            form method="post" action=(format!("{base}/members/{}/remove", m.user_id)) {
+                                                (csrf(s))
+                                                button.link type="submit" { "Remove" }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                @if v.manage {
+                    form.grid method="post" action=(format!("{base}/members")) {
+                        (csrf(s))
+                        label { "Email of their account on this server" input type="email" name="email" value=(email) required; }
+                        label {
+                            "Role"
+                            select name="role" {
+                                option value="member" selected { "Member" }
+                                option value="owner" { "Owner" }
+                            }
+                        }
+                        div { button.primary type="submit" { "Add" } }
+                    }
+                }
+            }
+            div.card {
+                h2 { "Computers" }
+                p.muted { "Each member shares their own computers from the computer's page." }
+                @if v.computers.is_empty() {
+                    p { "None yet." }
+                } @else {
+                    table {
+                        thead { tr { th { "Name" } th { "Owner" } th { "Status" } } }
+                        tbody {
+                            @for c in v.computers {
+                                tr {
+                                    td { (c.computer.name) }
+                                    td { (c.owner_name) " " span.muted { (c.owner_email) } }
+                                    td {
+                                        @if online(c.computer.id) { span.badge.ok { "Shared" } } @else { span.muted { "Offline" } }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            @if v.manage {
+                div.card {
+                    h2 { "Name" }
+                    form.stack method="post" action=(format!("{base}/rename")) {
+                        (csrf(s))
+                        label { "Name" input type="text" name="name" value=(o.name) required maxlength="100"; }
+                        button type="submit" { "Rename" }
+                    }
+                }
+            }
+            @if v.role.is_some() {
+                div.card {
+                    h2 { "Leave" }
+                    p.muted { "Your computers are no longer shared with it." }
+                    form method="post" action=(format!("{base}/members/{}/remove", s.user.id)) {
+                        (csrf(s))
+                        button type="submit" { "Leave " (o.name) }
+                    }
+                }
+            }
+            @if v.manage {
+                div.card.danger-zone {
+                    h2 { "Delete" }
+                    form.stack method="post" action=(format!("{base}/delete")) {
+                        (csrf(s))
+                        label.check { input type="checkbox" name="confirm" required; "Delete " (o.name) " for every member" }
+                        button.danger type="submit" { "Delete organisation" }
+                    }
+                }
+            }
         },
     )
 }
@@ -314,6 +744,23 @@ pub fn account(s: &Session, ok: Option<&str>, error: Option<&str>) -> Markup {
                 }
             }
             div.card {
+                h2 { "Name" }
+                form.row method="post" action="/account/name" {
+                    (csrf(s))
+                    input type="text" name="name" value=(s.user.name) required maxlength="100" autocomplete="name" aria-label="Name";
+                    button type="submit" { "Save" }
+                }
+                p.muted { "Shown to the people you let connect, and in the organisations you belong to." }
+            }
+            @if s.user.limits().any() {
+                div.card {
+                    h2 { "Limits" }
+                    (limit_facts(&s.user.limits()))
+                    p.muted { "Set by the server's administrator. Connections that go directly from computer to computer are \
+                               not limited: only those through the server's relay are counted." }
+                }
+            }
+            div.card {
                 h2 { @if s.user.password_hash.is_some() { "Change password" } @else { "Set a password" } }
                 form.stack method="post" action="/account/password" {
                     (csrf(s))
@@ -333,6 +780,41 @@ pub fn account(s: &Session, ok: Option<&str>, error: Option<&str>) -> Markup {
                     button type="submit" { "Sign out everywhere else" }
                 }
             }
+            div.card {
+                h2 { "Your data" }
+                p.muted { "Everything this server keeps about you, as a file. What it keeps, why and for how long: "
+                          a href="/privacy" { "privacy" } "." }
+                a.button href="/account/data" { "Download my data" }
+            }
+            div.card.danger-zone {
+                h2 { "Delete my account" }
+                form.stack method="post" action="/account/delete" {
+                    (csrf(s))
+                    @if s.user.password_hash.is_some() {
+                        label { "Password" input type="password" name="password" required autocomplete="current-password"; }
+                    }
+                    label.check { input type="checkbox" name="confirm" required; "Delete my account, its computers and what they shared, for good" }
+                    button.danger type="submit" { "Delete my account" }
+                }
+            }
+        },
+    )
+}
+
+pub fn account_deleted(legal_records: bool) -> Markup {
+    page(
+        "Account deleted",
+        None,
+        html! {
+            div.auth {
+                h1 { "Account deleted" }
+                p { "Your account and its computers are deleted, and its apps are signed out." }
+                @if legal_records {
+                    p.muted { "As the law requires, the server keeps your email address for five years, your name for \
+                               one year and the record of your connections for one year from each: see "
+                              a href="/privacy" { "privacy" } "." }
+                }
+            }
         },
     )
 }
@@ -345,20 +827,59 @@ pub struct NewUserValues<'a> {
     pub admin: bool,
 }
 
+/// What the users page shows besides the users.
+pub struct UsersExtra<'a> {
+    /// Registrations waiting for approval.
+    pub waiting: &'a [Registration],
+    /// Banned addresses (of accounts that may be deleted).
+    pub banned_addresses: i64,
+    pub sso: bool,
+}
+
 pub fn users(
     s: &Session,
     users: &[User],
     ok: Option<&str>,
     error: Option<&str>,
     form: &NewUserValues,
-    sso: bool,
+    extra: &UsersExtra,
 ) -> Markup {
+    let sso = extra.sso;
     page(
         "Users",
         Some(s),
         html! {
             h1 { "Users" }
             (notice(ok, error))
+            @if !extra.waiting.is_empty() {
+                div.card {
+                    h2 { "Waiting for approval" }
+                    p.muted { "They confirmed their address. Approving creates the account with the server's default \
+                               limits; either way, they get a mail." }
+                    table {
+                        thead { tr { th { "Name" } th { "Email" } th { "Confirmed" } th {} } }
+                        tbody {
+                            @for r in extra.waiting {
+                                tr {
+                                    td { (r.name) }
+                                    td { (r.email) }
+                                    td.muted { (ago(&r.confirmed_at)) }
+                                    td.actions {
+                                        form.row method="post" action=(format!("/admin/registrations/{}/approve", r.id)) {
+                                            (csrf(s))
+                                            button.primary type="submit" { "Approve" }
+                                        }
+                                        form.row method="post" action=(format!("/admin/registrations/{}/refuse", r.id)) {
+                                            (csrf(s))
+                                            button type="submit" { "Refuse" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             div.card.flush {
                 table {
                     thead { tr { th { "Name" } th { "Email" } th { "Role" } th { "Sign-in" } th { "Last sign-in" } } }
@@ -369,7 +890,9 @@ pub fn users(
                                 td { (u.email) }
                                 td {
                                     @if u.is_admin { span.badge.accent { "Admin" } } @else { "User" }
-                                    @if u.disabled { " " span.badge.danger { "Disabled" } }
+                                    @if u.banned_reason.is_some() { " " span.badge.danger { "Banned" } }
+                                    @else if u.disabled { " " span.badge.danger { "Disabled" } }
+                                    @if u.limits().any() { " " span.badge.muted { "Limited" } }
                                 }
                                 td { (sign_in_methods(u)) }
                                 td.muted {
@@ -398,6 +921,19 @@ pub fn users(
                     div { button.primary type="submit" { "Add user" } }
                 }
             }
+            div.card {
+                h2 { "Banned addresses" }
+                p.muted {
+                    (extra.banned_addresses) @if extra.banned_addresses == 1 { " address is" } @else { " addresses are" }
+                    " banned: they cannot register, even once their account is deleted. The server keeps only a hash \
+                     of them: type an address to lift its ban."
+                }
+                form.row method="post" action="/admin/bans/lift" {
+                    (csrf(s))
+                    input type="email" name="email" required placeholder="address" aria-label="Address";
+                    button type="submit" { "Lift the ban" }
+                }
+            }
         },
     )
 }
@@ -416,7 +952,7 @@ pub fn user(s: &Session, u: &User, ok: Option<&str>, error: Option<&str>) -> Mar
                 dl.facts {
                     dt { "Email" } dd { (u.email) }
                     dt { "Sign-in" } dd { (sign_in_methods(u)) }
-                    dt { "Created" } dd { (date(&u.created_at)) }
+                    dt { "Created" } dd { (date(&u.created_at)) @if u.self_registered { " (registered by themselves)" } }
                     dt { "Last sign-in" } dd { @match &u.last_login_at { Some(t) => { (date(t)) } None => { "never" } } }
                 }
             }
@@ -426,13 +962,28 @@ pub fn user(s: &Session, u: &User, ok: Option<&str>, error: Option<&str>) -> Mar
                     (csrf(s))
                     label { "Name" input type="text" name="name" value=(u.name) required maxlength="100"; }
                     label.check { input type="checkbox" name="admin" checked[u.is_admin] disabled[me]; "Administrator" }
-                    label.check { input type="checkbox" name="disabled" checked[u.disabled] disabled[me]; "Disabled (cannot sign in)" }
+                    label.check { input type="checkbox" name="disabled" checked[u.disabled] disabled[me || u.banned_reason.is_some()]; "Disabled (cannot sign in)" }
                     @if me {
                         // disabled boxes are not submitted: keep the current values
                         input type="hidden" name="admin" value="on";
                         p.muted { "You cannot remove your own administrator rights or disable yourself." }
                     }
                     button.primary type="submit" { "Save" }
+                }
+            }
+            div.card {
+                h2 { "Limits" }
+                p.muted { "Empty: unlimited. The relay carries the connections that find no direct path: they count, \
+                           direct ones do not. Changes apply when a computer starts sharing or a connection asks for the relay." }
+                form.grid method="post" action=(format!("{base}/limits")) {
+                    (csrf(s))
+                    label { "Computers shared at a time"
+                        input type="number" name="computers" min="0" max="10000" value=(u.max_computers.map(|n| n.to_string()).unwrap_or_default()) placeholder="unlimited"; }
+                    label { "Relayed connections at a time"
+                        input type="number" name="relayed" min="0" max="10000" value=(u.max_relayed.map(|n| n.to_string()).unwrap_or_default()) placeholder="unlimited"; }
+                    label { "Relayed bitrate (Mbit/s per connection)"
+                        input type="number" name="relay_mbps" min="0.5" max="100000" step="0.5" value=(mbps_value(u.max_relay_kbps)) placeholder="unlimited"; }
+                    div { button.primary type="submit" { "Save limits" } }
                 }
             }
             @if u.oidc_subject.is_some() {
@@ -453,6 +1004,33 @@ pub fn user(s: &Session, u: &User, ok: Option<&str>, error: Option<&str>) -> Mar
                     label { "New password" input type="password" name="password" required minlength="8" autocomplete="new-password"; }
                     button type="submit" { "Set password" }
                     p.muted { "The user is signed out of every browser." }
+                }
+            }
+            @if let Some(reason) = &u.banned_reason {
+                div.card.danger-zone {
+                    h2 { "Banned" }
+                    dl.facts {
+                        dt { "Since" } dd { @match &u.banned_at { Some(t) => { (date(t)) } None => { "?" } } }
+                        dt { "Reason" } dd { (reason) }
+                    }
+                    p.muted { "Disabled, and the address cannot register again even if the account is deleted. The \
+                               person is shown the reason when they sign in." }
+                    form method="post" action=(format!("{base}/unban")) {
+                        (csrf(s))
+                        button type="submit" { "Lift the ban" }
+                    }
+                }
+            } @else if !me {
+                div.card.danger-zone {
+                    h2 { "Ban" }
+                    form.stack method="post" action=(format!("{base}/ban")) {
+                        (csrf(s))
+                        label { "Reason (shown to the person)"
+                            input type="text" name="reason" required maxlength="500" placeholder="e.g. abuse of the relay"; }
+                        button.danger type="submit" { "Ban " (u.email) }
+                        p.muted { "Signs them out everywhere, disconnects their computers, and keeps the address from \
+                                   registering again, even once the account is deleted." }
+                    }
                 }
             }
             @if !me {
@@ -876,6 +1454,138 @@ pub fn session(s: &Session, r: &SessionReportRow, report: &SessionReport, attemp
                 (chart("Lost frames", "", report, |p| p.frames_lost as f32, true))
                 (chart("Lost packets", "", report, |p| p.packets_lost as f32, true))
                 p.muted.small { "One point every " (report.step) " s." }
+            }
+        },
+    )
+}
+
+/// What the privacy page says: the server's own settings.
+pub struct PrivacyFacts<'a> {
+    pub operator: Option<&'a str>,
+    pub contact: Option<&'a str>,
+    pub legal_records: bool,
+    pub registration: Option<config::Registration>,
+    pub relay: bool,
+}
+
+/// A contact: an email address or a web page, as a link.
+fn contact_link(contact: &str) -> Markup {
+    let href = if contact.starts_with("https://") || contact.starts_with("http://") {
+        contact.to_string()
+    } else if contact.contains('@') && !contact.contains(' ') {
+        format!("mailto:{contact}")
+    } else {
+        return html! { (contact) };
+    };
+    html! { a href=(href) { (contact) } }
+}
+
+pub fn privacy(f: &PrivacyFacts) -> Markup {
+    let attempts = crate::db::ATTEMPTS_KEPT_DAYS;
+    let reports = crate::db::SESSIONS_KEPT_DAYS;
+    page(
+        "Privacy",
+        None,
+        html! {
+            div.prose {
+                h1 { "Privacy" }
+                p.muted { "What this Kessl server keeps about the people who use it, why, and for how long. This page \
+                           is written from the server's own settings." }
+                h2 { "Who keeps it" }
+                p {
+                    @match f.operator { Some(name) => { strong { (name) } } None => { "The administrator of this server" } }
+                    " runs this server and decides what it keeps."
+                    @if let Some(contact) = f.contact { " Contact: " (contact_link(contact)) "." }
+                }
+                h2 { "What the server does not see" }
+                p { "Your screen, sound, keystrokes and files go directly from one of your computers to the other, \
+                     encrypted."
+                    @if f.relay { " When there is no direct path, the server's relay forwards the encrypted packets \
+                                    without being able to read them: it counts only their number and size." } }
+                h2 { "What it keeps" }
+                table.facts-table {
+                    thead { tr { th { "What" } th { "Why" } th { "How long" } } }
+                    tbody {
+                        tr {
+                            td { strong { "Your account" } ": email address, name, password (only as a salted hash), how \
+                                 you sign in, when the account was created and last signed in to, its limits." }
+                            td { "To let you sign in and use the service." }
+                            td { "Until the account is deleted."
+                                @if f.registration.is_some() {
+                                    " An account you created yourself and do not use for two years is deleted; you get \
+                                      an email 30 days before." } }
+                        }
+                        tr {
+                            td { strong { "Your computers" } ": the name of each computer signed in, when it signed in \
+                                 and was last seen, whom you let connect to it, the organisations you share it with." }
+                            td { "To connect your computers." }
+                            td { "Until you sign the computer out, or the account is deleted." }
+                        }
+                        tr {
+                            td { strong { "Connections" } ": the two computers, when, their public addresses and the \
+                                 local network addresses they offered to find a direct path, the app versions, whether \
+                                 the connection went directly or through the relay, and how it went." }
+                            td { "To find and fix connection problems." }
+                            td { (attempts) " days." }
+                        }
+                        tr {
+                            td { strong { "Session reports" } ", only if you turn them on in the app: length, bitrate, \
+                                 frame rate, latency and losses of each session." }
+                            td { "To improve the picture and the sound." }
+                            td { (reports) " days." }
+                        }
+                        @if f.legal_records {
+                            tr {
+                                td { strong { "Legal records" } ": when you created your account, signed in, or one of \
+                                     your apps connected to the server or asked to connect to a computer: the date, \
+                                     your IP address (and port when the server sees it), the computer. After your \
+                                     account is deleted: its email address and name." }
+                                td { "French law requires services open to the public to keep them, to identify their \
+                                      users when a judge or an authority lawfully asks (law 2004-575, article 6; decree \
+                                      2021-1362). They are given to no one else, and you cannot have them deleted early." }
+                                td { "One year from each record. After deletion: the address five years, the name one year." }
+                            }
+                        }
+                        @if let Some(r) = f.registration {
+                            tr {
+                                td { strong { "Registrations" } ": the address, name and password (hashed) given on the \
+                                     registration page." }
+                                td { "To check the address belongs to you"
+                                    @if r.approval { ", and let an administrator approve the account" } "." }
+                                td { "24 hours if the address is not confirmed."
+                                    @if r.approval { " A confirmed request waits 30 days at most." } }
+                            }
+                        }
+                        tr {
+                            td { strong { "Bans" } ": the reason, on a banned account; a hash of its address, not the \
+                                 address itself." }
+                            td { "To keep a banned person from registering again." }
+                            td { "Until an administrator lifts the ban." }
+                        }
+                        tr {
+                            td { strong { "Sign-in cookie" } ": a random token that keeps you signed in, in a cookie. \
+                                 No tracking or advertising cookie." }
+                            td { "To keep you signed in." }
+                            td { "7 days, or until you sign out." }
+                        }
+                    }
+                }
+                p.muted { "The server's technical log also notes sign-ins and connections, with addresses; the operator \
+                           keeps it only for the time needed to run the server." }
+                h2 { "Who sees it" }
+                p { "The operator. The people you let connect to your computers, and the members of your organisations, \
+                     see your name and email address. The operator's hosting and email providers handle it on the \
+                     operator's behalf. Nothing is sold or used for advertising." }
+                h2 { "Your rights" }
+                ul {
+                    li { "See everything the server keeps about you, and take it with you: " strong { "Download my data" }
+                         " on your " a href="/account" { "account page" } "." }
+                    li { "Correct your name there, or delete your account (the legal records above stay for the time \
+                          the law requires)." }
+                    li { "For anything else (objecting, limiting, a question): write to the contact above." }
+                    li { "You can also complain to your data protection authority: in France, the CNIL ("
+                         a href="https://www.cnil.fr" { "cnil.fr" } ")." }
+                }
             }
         },
     )

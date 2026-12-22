@@ -193,10 +193,25 @@ impl HostContext {
 /// Video bitrates a guest may choose (kbit/s).
 const MIN_KBPS: u32 = 500;
 const MAX_KBPS: u32 = 500_000;
+/// Through a relay that caps the bitrate: the video's share of the cap, percent (the rest is
+/// forward error correction, 30 % more packets, and QUIC).
+const RELAY_VIDEO_SHARE: u32 = 70;
+
+/// The highest video bitrate for a guest, kbit/s: `relay_kbps`, the relay's cap, if any.
+fn max_video_kbps(relay_kbps: Option<u32>) -> u32 {
+    relay_kbps.map_or(MAX_KBPS, |cap| (cap / 100 * RELAY_VIDEO_SHARE).clamp(MIN_KBPS, MAX_KBPS))
+}
+
+/// "10 Mbit/s", "2.5 Mbit/s".
+fn mbps(kbps: u32) -> String {
+    if kbps.is_multiple_of(1000) { format!("{} Mbit/s", kbps / 1000) } else { format!("{:.1} Mbit/s", f64::from(kbps) / 1000.0) }
+}
 
 /// The QUIC link to one guest, sampled for adaptive bitrate.
 struct Link {
     quic: kessl_net::quinn::Connection,
+    /// The highest bitrate the guest may choose (lower through a relay that caps it).
+    max_kbps: u32,
     /// None: the guest wants a fixed bitrate.
     rate: Option<RateController>,
     prev: Option<kessl_net::quinn::ConnectionStats>,
@@ -382,11 +397,14 @@ impl Drop for Streams {
     }
 }
 
+/// `connected`: called with the guest's name once it is let in.
 pub async fn run_guest(
     ctx: Arc<HostContext>,
     conn: kessl_net::kyproto::Connection,
     quic: kessl_net::quinn::Connection,
     remote: SocketAddr,
+    relay_kbps: Option<u32>,
+    connected: impl FnOnce(&str),
 ) -> Result<()> {
     let conn = Arc::new(conn);
     // The control endpoint must be the first one registered (id 0, known by the client).
@@ -410,6 +428,8 @@ pub async fn run_guest(
     }
     tracing::info!("guest {remote} is '{}' prefs={:?}", hello.client_name, hello.prefs);
 
+    connected(&hello.client_name);
+
     // subscribed before the list is read: no change goes unnoticed
     let mut display_changes = ctx.changed.subscribe();
     tx.send(HostMsg::Welcome(Welcome {
@@ -417,14 +437,22 @@ pub async fn run_guest(
         host_name: ctx.host_name.clone(),
         displays: ctx.displays().iter().map(|d| d.to_info()).collect(),
     }))?;
+    let max_kbps = max_video_kbps(relay_kbps);
+    if let Some(cap) = relay_kbps
+        && hello.prefs.bitrate_kbps > max_kbps
+    {
+        let reason = format!("the server's relay limits this connection to {}", mbps(cap));
+        tracing::info!("guest {remote}: video up to {max_kbps} kbit/s ({reason})");
+        tx.send(HostMsg::Bitrate { kbps: max_kbps, max_kbps, reason: Some(reason) })?;
+    }
 
     let mut tasks = JoinSet::new();
     let mut streams = Streams {
         ctx: ctx.clone(),
         conn: conn.clone(),
         tx: tx.clone(),
-        prefs: StreamPrefs { bitrate_kbps: hello.prefs.bitrate_kbps.clamp(MIN_KBPS, MAX_KBPS), ..hello.prefs.clone() },
-        current_kbps: Arc::new(AtomicU32::new(hello.prefs.bitrate_kbps.clamp(MIN_KBPS, MAX_KBPS))),
+        prefs: StreamPrefs { bitrate_kbps: hello.prefs.bitrate_kbps.clamp(MIN_KBPS, max_kbps), ..hello.prefs.clone() },
+        current_kbps: Arc::new(AtomicU32::new(hello.prefs.bitrate_kbps.clamp(MIN_KBPS, max_kbps))),
         quic: quic.clone(),
         next_id: 0,
         active: Vec::new(),
@@ -505,7 +533,7 @@ pub async fn run_guest(
     }
 
     let rate = hello.prefs.adaptive.then(|| RateController::new(streams.prefs.bitrate_kbps));
-    let link = Link { quic, rate, prev: None, keyframe_requests: 0 };
+    let link = Link { quic, max_kbps, rate, prev: None, keyframe_requests: 0 };
     let result = control_loop(&mut streams, &tx, &mut rx, &conn, &mut tasks, &mut display_changes, link).await;
     tasks.abort_all();
     result
@@ -553,7 +581,7 @@ async fn control_loop(
                     }
                 }
                 Some(ClientMsg::SetBitrate { kbps }) => {
-                    let kbps = kbps.clamp(MIN_KBPS, MAX_KBPS);
+                    let kbps = kbps.clamp(MIN_KBPS, link.max_kbps);
                     streams.prefs.bitrate_kbps = kbps;
                     let now = match &mut link.rate {
                         Some(rate) => {
@@ -588,15 +616,20 @@ fn media(is_config: bool, is_key: bool, pts: u64, payload: Bytes) -> AVPacket {
     })
 }
 
+/// The Opus identification header (RFC 7845): stereo, no pre-skip, 48 kHz, no gain.
+const OPUS_HEAD: [u8; 19] = *b"OpusHead\x01\x02\0\0\x80\xbb\0\0\0\0\0";
+
 /// Forwards the computer's sound to one guest over a Kyber audio endpoint (QUIC datagrams +
 /// RaptorQ). The codec packet gives the frame size: the guest's receiver counts the samples
-/// of lost frames with it.
+/// of lost frames with it. It hands over no frame before a config packet: Opus needs none, but
+/// without it guests hear nothing. (Guests that do not skip it get a packet Opus refuses.)
 async fn send_audio(endpoint: AudioServerEndpoint, mut frames: mpsc::Receiver<Arc<AudioPacket>>) -> Result<()> {
     let mut send = endpoint.ready().await?;
     send.send(AVPacket::Codec(CodecPacket {
         header: CodecPacketHeader { codec: AudioCodec::Opus.kyber_id(), rotation: 0, frame_size: crate::audio::FRAME as u16 },
     }))
     .await?;
+    send.send(media(true, false, 0, Bytes::from_static(&OPUS_HEAD))).await?;
     while let Some(p) = frames.recv().await {
         send.send(media(false, true, p.pts_us, p.data.clone())).await?;
     }
@@ -660,5 +693,83 @@ impl VideoSender {
             send.send(media(false, p.keyframe, p.pts_us, p.payload.clone())).await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_cap() {
+        assert_eq!(max_video_kbps(None), MAX_KBPS);
+        assert_eq!(max_video_kbps(Some(10_000)), 7_000);
+        assert_eq!(max_video_kbps(Some(300)), MIN_KBPS);
+        assert_eq!(mbps(10_000), "10 Mbit/s");
+        assert_eq!(mbps(2_500), "2.5 Mbit/s");
+    }
+
+    /// The host's sound over a real (loopback) Kyber connection, to the guest's player.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sound_reaches_the_guest() {
+        use kessl_client_core::audio::{AudioOutput, AudioRing};
+        struct Player(Arc<Mutex<Option<Arc<AudioRing>>>>);
+        impl AudioOutput for Player {
+            fn start(&self, ring: Arc<AudioRing>) -> Result<Box<dyn Send>> {
+                *self.0.lock() = Some(ring);
+                Ok(Box::new(()))
+            }
+        }
+        kessl_net::init();
+        let dir = std::env::temp_dir().join(format!("kessl-audio-it-{}", std::process::id()));
+        let identity = kessl_net::identity::HostIdentity::load_or_create(&dir, false).unwrap();
+        let (server, _raw) =
+            kessl_net::endpoint::server_endpoint("127.0.0.1:0".parse().unwrap(), identity.cert.clone(), identity.key()).unwrap();
+        let link = kessl_proto::link::ShareLink {
+            host: "127.0.0.1".into(),
+            port: server.local_addr().unwrap().port(),
+            token: identity.token.clone(),
+            fingerprint: identity.fingerprint.clone(),
+        };
+        let token = identity.token.clone();
+        let (id_tx, id_rx) = tokio::sync::oneshot::channel();
+        let host = tokio::spawn(async move {
+            let incoming = server.accept().await.unwrap();
+            let (conn, _, _) = kessl_net::endpoint::accept_guest(incoming, |t| t == token).await.unwrap();
+            let (id, endpoint) = conn.register_audio_endpoint(AudioProtocol::UnreliableFec).await.unwrap();
+            let _ = id_tx.send(id);
+            let (frames, rx) = mpsc::channel(20);
+            let sending = tokio::spawn(send_audio(endpoint, rx));
+            // 200 frames of a tone, 10 ms each
+            let mut encoder = crate::audio::Encoder::new().unwrap();
+            for n in 0..200usize {
+                let pcm: Vec<f32> = (0..crate::audio::FRAME)
+                    .flat_map(|i| [((n * crate::audio::FRAME + i) as f32 * 0.0576).sin() * 0.5; 2])
+                    .collect();
+                let data = encoder.encode(&pcm).unwrap();
+                if frames.send(Arc::new(AudioPacket { pts_us: n as u64 * 10_000, data })).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            sending.abort();
+        });
+        let cc = kessl_net::endpoint::connect(&link).await.unwrap();
+        let endpoint = cc.conn.connect_audio_endpoint(id_rx.await.unwrap(), AudioProtocol::UnreliableFec).unwrap();
+        let ring = Arc::new(Mutex::new(None));
+        let guest = tokio::spawn(kessl_client_core::audio::recv_audio(endpoint, Arc::new(Player(ring.clone()))));
+        let mut peak = 0f32;
+        for _ in 0..300 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            let mut out = vec![0f32; 960];
+            if let Some(ring) = ring.lock().as_ref() {
+                ring.pull(&mut out);
+            }
+            peak = out.iter().fold(peak, |m, v| m.max(v.abs()));
+        }
+        guest.abort();
+        host.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(peak > 0.3, "the guest hears nothing (peak {peak})");
     }
 }

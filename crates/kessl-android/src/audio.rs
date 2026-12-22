@@ -8,8 +8,12 @@ use ndk::audio::{
 };
 use kessl_client_core::audio::{AudioOutput, AudioRing, CHANNELS, SAMPLE_RATE};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-pub struct AAudio;
+pub struct AAudio {
+    /// Set by the app's menu.
+    pub muted: Arc<AtomicBool>,
+}
 
 struct Player(AudioStream);
 
@@ -23,6 +27,10 @@ impl Drop for Player {
 }
 
 impl AudioOutput for AAudio {
+    fn muted(&self) -> bool {
+        self.muted.load(Ordering::Relaxed)
+    }
+
     fn start(&self, ring: Arc<AudioRing>) -> Result<Box<dyn Send>> {
         let stream = AudioStreamBuilder::new()?
             .direction(AudioDirection::Output)

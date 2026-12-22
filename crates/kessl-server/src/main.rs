@@ -8,8 +8,12 @@ mod config;
 mod connections;
 mod db;
 mod downloads;
+mod mail;
+mod moderation;
 mod oidc;
 mod pages;
+mod privacy;
+mod register;
 mod relay;
 mod rendezvous;
 mod web;
@@ -31,7 +35,10 @@ pub struct AppState {
     pub oidc: Option<Arc<oidc::Oidc>>,
     pub rdv: Arc<rendezvous::Hub>,
     /// Files offered on the home page (the app), read at startup.
-    pub downloads: Arc<[downloads::Download]>,
+    /// When `KESSL_SMTP_URL` is set.
+    pub mailer: Option<Arc<mail::Mailer>>,
+    pub mail_throttle: Arc<register::MailThrottle>,
+    pub records: Arc<privacy::Records>,
 }
 
 impl AppState {
@@ -97,6 +104,14 @@ async fn main() -> Result<()> {
         }
         None => None,
     };
+    let mailer = cfg.smtp.as_ref().map(mail::Mailer::new).transpose()?.map(Arc::new);
+    if let Some(r) = &cfg.registration {
+        let approval = if r.approval { ", approved by an administrator" } else { "" };
+        tracing::info!("registration open{approval}, new accounts limited to {:?}", r.limits);
+    }
+    if cfg.legal_records {
+        tracing::info!("keeping the legal records (connections one year, deleted accounts' addresses five)");
+    }
     let cfg = Arc::new(cfg);
     let db = db::connect(&cfg.database_url).await?;
     db::migrate(&db).await?;
@@ -127,17 +142,34 @@ async fn main() -> Result<()> {
             None => "off".into(),
         }
     );
-    let downloads = {
-        let (dir, explicit) = match &cfg.downloads_dir {
-            Some(dir) => (dir.clone(), true),
-            None => (downloads::DEFAULT_DIR.into(), false),
-        };
-        tokio::task::spawn_blocking(move || downloads::load(&dir, explicit)).await??
+    let records = Arc::new(privacy::Records::new(db.clone(), cfg.legal_records));
+    let state = AppState {
+        db,
+        cfg: cfg.clone(),
+        limiter: Arc::default(),
+        oidc,
+        rdv,
+        mailer,
+        mail_throttle: Arc::default(),
+        records,
     };
-    let state = AppState { db, cfg: cfg.clone(), limiter: Arc::default(), oidc, rdv, downloads: downloads.into() };
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            let mut every = tokio::time::interval(Duration::from_secs(6 * 3600));
+            loop {
+                every.tick().await;
+                if let Err(e) = privacy::unused_accounts(&st).await {
+                    tracing::warn!("cannot handle unused accounts: {e:#}");
+                }
+            }
+        });
+    }
     tokio::spawn(rendezvous::serve(state.clone(), rdv_endpoint));
     let listener = tokio::net::TcpListener::bind(cfg.http_bind).await?;
     tracing::info!("web administration on {} (public URL {})", cfg.http_bind, cfg.public_url);
-    axum::serve(listener, web::router(state)).with_graceful_shutdown(shutdown_signal()).await?;
+    // the peer's address, for the legal records
+    let app = web::router(state).into_make_service_with_connect_info::<std::net::SocketAddr>();
+    axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await?;
     Ok(())
 }

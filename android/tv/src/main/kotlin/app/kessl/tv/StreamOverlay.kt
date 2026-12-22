@@ -19,6 +19,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
@@ -27,8 +28,9 @@ import androidx.compose.ui.unit.sp
 import androidx.tv.material3.Button
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
+import kotlinx.coroutines.delay
 
-enum class MenuAction { Keyboard, ToggleMode, ToggleGamepads, RightClick, Escape, WindowsKey, AltTab, CtrlAltDel, ToggleStats, Disconnect }
+enum class MenuAction { Keyboard, ToggleMode, ToggleGamepads, RightClick, Escape, WindowsKey, AltTab, CtrlAltDel, ToggleSound, ToggleStats, Disconnect }
 
 @Composable
 fun StreamOverlay(ui: StreamActivity.Ui, onAction: (MenuAction) -> Unit) {
@@ -64,6 +66,22 @@ fun StreamOverlay(ui: StreamActivity.Ui, onAction: (MenuAction) -> Unit) {
                     )
                 }
             }
+            ui.notice?.let { notice ->
+                Text(
+                    notice,
+                    Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 48.dp)
+                        .background(Color(0xE0101318), RoundedCornerShape(20.dp))
+                        .padding(horizontal = 20.dp, vertical = 10.dp),
+                    color = Color.White,
+                    maxLines = 1,
+                )
+                LaunchedEffect(notice) {
+                    delay(5_000)
+                    ui.notice = null
+                }
+            }
             if (ui.menuOpen) Menu(ui, onAction, Modifier.align(Alignment.CenterEnd))
         }
     }
@@ -72,6 +90,7 @@ fun StreamOverlay(ui: StreamActivity.Ui, onAction: (MenuAction) -> Unit) {
 @Composable
 private fun Menu(ui: StreamActivity.Ui, onAction: (MenuAction) -> Unit, modifier: Modifier) {
     val first = remember { FocusRequester() }
+    val last = remember { FocusRequester() }
     Column(
         modifier
             .fillMaxHeight()
@@ -92,13 +111,29 @@ private fun Menu(ui: StreamActivity.Ui, onAction: (MenuAction) -> Unit, modifier
             MenuAction.WindowsKey to "Windows key",
             MenuAction.AltTab to "Alt+Tab",
             MenuAction.CtrlAltDel to "Ctrl+Alt+Del",
+            MenuAction.ToggleSound to if (ui.sound) "Mute the sound" else "Unmute the sound",
             MenuAction.ToggleStats to if (ui.showStats) "Hide statistics" else "Show statistics",
             MenuAction.Disconnect to "Disconnect",
         )
         items.forEachIndexed { i, (action, label) ->
             Button(
                 onClick = { onAction(action) },
-                modifier = Modifier.fillMaxWidth().let { if (i == 0) it.focusRequester(first) else it },
+                // up from the first entry goes to the last, and back; nothing on the sides
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .let {
+                        when (i) {
+                            0 -> it.focusRequester(first)
+                            items.lastIndex -> it.focusRequester(last)
+                            else -> it
+                        }
+                    }
+                    .focusProperties {
+                        if (i == 0) up = last
+                        if (i == items.lastIndex) down = first
+                        left = FocusRequester.Cancel
+                        right = FocusRequester.Cancel
+                    },
             ) { Text(label) }
         }
     }

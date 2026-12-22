@@ -7,7 +7,7 @@ over the phone. Remote access, unattended access, game streaming and remote supp
 you can also self-host.
 
 <p align="center">
-  <img src="docs/images/launcher.png" alt="The Kessl launcher: connect with a link or a code, your computers, share this computer" width="420">
+  <img src="docs/images/launcher.png" alt="The Kessl launcher: remote access to your computers, local network, settings" width="420">
 </p>
 
 - **Low latency, high frame rate.** Hardware video encoding (NVIDIA NVENC, Intel Quick Sync,
@@ -15,8 +15,10 @@ you can also self-host.
 - **Works across the internet without opening ports.** Kessl connects the two computers
   directly (NAT hole punching) and relays the session when no direct path exists.
 - **End-to-end encrypted.** Even when relayed, the server only sees encrypted packets.
-- **No account needed to help someone.** Send a link, or read out a one-time code such as
-  `7KQ2-M9XD-4T`.
+- **Safe by default.** Through a server, your own computers connect, and other accounts only
+  if you share with them and someone at the screen accepts (an organisation's owners excepted).
+  Nothing a stranger could copy, such as a link, opens yours. On your own network, a one-time
+  code lets one person in once, and a share link is an explicit choice.
 - **Unattended access.** Reach your own computers at any time, sign-in screen and UAC prompts
   included.
 - **Everything you expect:** sound, clipboard, file transfer, several monitors, gamepads (Xbox
@@ -49,27 +51,35 @@ file manager, or with `adb install`). See [android/README.md](android/README.md)
 
 ## Get started
 
-Open **Kessl** from the Start menu. There are three ways to connect, from the simplest to the
-most permanent.
-
-### Help someone right now: a one-time code
-
-1. On the computer to reach, click **Start sharing**, then **One-time code**.
-2. Read the code out (`7KQ2-M9XD-4T`). It works once, for 10 minutes.
-3. On your computer, type the code in the **Connect** field and click **Connect**.
-
-### Share with a link
-
-Click **Start sharing**, then copy the link and send it. Whoever opens it connects: Kessl opens
-by itself when the link is clicked. The link is like a password: anyone holding it can see and
-control your computer while sharing is on.
+Open **Kessl** from the Start menu.
 
 ### Your own computers, from anywhere
 
-On each of your computers, click **Sign in** (with Kessl's server, `relay.kessl.app`, or your
-own) and approve the sign-in in your browser. Your computers then appear under **Your
-computers**: click **Connect**, wherever you are. Tick **Share from Windows startup** to reach a
-computer even when nobody is signed in to it.
+In the **Remote access** tab of each of your computers, click **Sign in** (with Kessl's server,
+`relay.kessl.app`, or your own) and approve the sign-in in your browser. On the computer to
+reach, click **Enable hosting** (and tick **Host when Kessl starts** to keep it on). It then
+shows as online under **Your computers** on the others: click **Connect**, wherever you are. To
+reach a computer even when nobody is signed in to it, see **Startup** under **Settings**.
+
+To let someone else in, add their account to the computer on the server's web page: they see
+it under **Shared with you**, and each time they connect, the person at the computer's screen
+accepts or refuses. To share with a team, create an organisation on the web page and share the
+computer with it: its owners connect without the question, its members like anyone else.
+
+### A one-time code, on your own network
+
+To let someone in once, with no account: in the **Local network** tab, click **Get a code** and
+read it out. They type it in Kessl on a computer or an Android TV on the same network, and
+connect. A code works once, within 10 minutes.
+
+### A share link, on your own network
+
+Off by default. In the **Local network** tab, click **Enable local hosting** and confirm, then
+**Copy the link** and send it. Whoever opens it connects: Kessl opens by itself
+when the link is clicked. The link is like a password: anyone who has it can see and control
+your computer while local hosting is on. It points straight at your computer, so it works on
+its network (or through a port you open), never through a server. **Disable local hosting**
+stops the link; the next one is new.
 
 ### During a session
 
@@ -97,7 +107,9 @@ several monitors, unattended access, privacy and reports, troubleshooting.
 Kessl installs `kessl-cli`, to script it from a terminal:
 
 ```
-kessl-cli host                         # share this computer, print its link
+kessl-cli host                         # share this computer with your other computers
+kessl-cli host --share-link            # also accept its share link, and print it
+kessl-cli host --code                  # print a one-time code for someone on this network
 kessl-cli connect "kessl://…"          # connect with a link
 kessl-cli connect --code 7KQ2-M9XD-4T  # connect with a one-time code
 kessl-cli login                        # sign in to relay.kessl.app (or: kessl-cli login kessl.example.org)
@@ -122,15 +134,16 @@ docker compose up -d --build
 ```
 
 It comes with a web administration (users, computers, connection and session statistics),
-single sign-on through any OpenID Connect provider, and offers the app for download to its
-users. In the app, type your server's address instead of `relay.kessl.app` when signing in.
+single sign-on through any OpenID Connect provider, and links its users to the app.
+In the app, type your server's address instead of `relay.kessl.app` when signing in.
 See **[deploy/README.md](deploy/README.md)** for ports, configuration, TLS and security.
 
 ### Networking
 
 | Port | Where | For |
 |---|---|---|
-| UDP 9420 | host | direct connections with a share link (forward it only for links across the internet without a server) |
+| UDP 9420 | host | direct connections with a share link or a one-time code (forward it only to use a link across the internet) |
+| UDP 9419 | host | finding computers on the local network, only while a one-time code is waiting or the computer is [shown on the network](docs/USER-GUIDE.md#computers-on-this-network) |
 | TCP 8080 | server | web administration and app API, behind a TLS reverse proxy |
 | UDP 9421 | server | rendezvous |
 | UDP 9422–9471 | server | relay, one port per relayed session |
