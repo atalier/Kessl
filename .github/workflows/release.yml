@@ -322,7 +322,7 @@ jobs:
       - id: present
         name: Look for the Android app
         run: |
-          if [ -x android/gradlew ]; then
+          if [ -f android/gradlew ]; then
             echo "app=true" >> "$GITHUB_OUTPUT"
           else
             echo "app=false" >> "$GITHUB_OUTPUT"
@@ -431,6 +431,9 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
       - uses: docker/build-push-action@v7
+        env:
+          # the build's record would be one more artifact, published with the release
+          DOCKER_BUILD_RECORD_UPLOAD: false
         with:
           context: .
           file: crates/kessl-server/Dockerfile
