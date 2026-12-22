@@ -68,9 +68,11 @@ import androidx.tv.material3.Text
 import app.kessl.core.Account
 import app.kessl.core.AccountStore
 import app.kessl.core.Codecs
+import app.kessl.core.Discovery
 import app.kessl.core.LoginPending
 import app.kessl.core.LoginPoll
 import app.kessl.core.Native
+import app.kessl.core.NearbyComputer
 import app.kessl.core.OneTimeCode
 import app.kessl.core.RemoteComputer
 import app.kessl.core.ServerApi
@@ -123,6 +125,8 @@ private fun Home(
     /** Said once on the home screen (signed out by the server...). */
     var notice by remember { mutableStateOf<String?>(null) }
     var resumed by remember { mutableStateOf(true) }
+    /** The computers this network shows. */
+    var nearby by remember { mutableStateOf<List<NearbyComputer>>(emptyList()) }
     val scope = rememberCoroutineScope()
     // back from a session: it may have added or renamed a computer
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -161,10 +165,18 @@ private fun Home(
             delay(10_000)
         }
     }
+    LaunchedEffect(resumed, screen) {
+        if (!resumed || screen != Screen.Home) return@LaunchedEffect
+        while (true) {
+            nearby = withContext(Dispatchers.IO) { Discovery.find() }
+            delay(8_000)
+        }
+    }
     Box(Modifier.fillMaxSize().background(Color(0xFF101318))) {
         when (screen) {
             Screen.Home -> HomeScreen(
                 hosts = hosts,
+                nearby = nearby,
                 signedIn = signedIn,
                 notice = notice,
                 settings = settings,
@@ -235,6 +247,7 @@ private val Dim = Color(0xFF80868F)
 @Composable
 private fun HomeScreen(
     hosts: List<SavedHost>,
+    nearby: List<NearbyComputer>,
     signedIn: AccountState?,
     notice: String?,
     settings: Settings,
@@ -283,11 +296,12 @@ private fun HomeScreen(
                                 Text(
                                     when {
                                         !c.online -> "Not shared right now"
+                                        c.inUse -> "Shared: someone is connected"
                                         c.owner != null && !c.coOwner -> "Shared: they accept each session"
                                         else -> "Shared: ready"
                                     },
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = if (c.online) Color(0xFF8FE3A0) else Dim,
+                                    color = if (!c.online) Dim else if (c.inUse) Color(0xFF8AB4FF) else Color(0xFF8FE3A0),
                                 )
                             }
                         }
@@ -325,6 +339,23 @@ private fun HomeScreen(
                     Column(Modifier.fillMaxSize().padding(18.dp), verticalArrangement = Arrangement.Center) {
                         Text("Connect with a code", style = MaterialTheme.typography.titleMedium)
                         Text("From a computer on this network", style = MaterialTheme.typography.bodySmall, color = Dim)
+                    }
+                }
+            }
+        }
+        if (nearby.isNotEmpty()) {
+            Text("On this network", style = MaterialTheme.typography.titleLarge, color = Color.White)
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(20.dp), contentPadding = PaddingValues(16.dp)) {
+                items(nearby, key = { "${it.name} ${it.ip}" }) { n ->
+                    Card(onClick = code, modifier = Modifier.size(260.dp, 146.dp)) {
+                        Column(Modifier.fillMaxSize().padding(18.dp), verticalArrangement = Arrangement.SpaceBetween) {
+                            Text(n.name, style = MaterialTheme.typography.titleLarge, maxLines = 1)
+                            Text(
+                                if (n.code) "A code is waiting there" else "Connect with its one-time code",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Dim,
+                            )
+                        }
                     }
                 }
             }

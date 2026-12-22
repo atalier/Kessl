@@ -50,6 +50,8 @@ struct Host {
     candidates: Vec<SocketAddr>,
     /// Asks the person at its screen before letting in another account.
     confirm: bool,
+    /// Connected to it now, as it says.
+    guests: u32,
     tx: mpsc::UnboundedSender<Push>,
     conn: quinn::Connection,
 }
@@ -83,6 +85,11 @@ pub struct Hub {
 impl Hub {
     pub fn is_online(&self, computer_id: i64) -> bool {
         self.hosts.lock().unwrap().contains_key(&computer_id)
+    }
+
+    /// Guests connected to a sharing computer now.
+    pub fn guests(&self, computer_id: i64) -> u32 {
+        self.hosts.lock().unwrap().get(&computer_id).map_or(0, |h| h.guests)
     }
 
     pub fn relay_enabled(&self) -> bool {
@@ -415,6 +422,12 @@ async fn handle_msg(
         AppMsg::Hello { .. } | AppMsg::Guest { .. } => error("already signed in"),
         // from older hosts: one-time codes are not routed any more
         AppMsg::Codes { .. } => None,
+        AppMsg::Guests { count } => {
+            if let Some(host) = hub.hosts.lock().unwrap().get_mut(&app.computer.id).filter(|h| h.conn_id == conn_id) {
+                host.guests = count;
+            }
+            None
+        }
         // `share`, from older hosts: guests without an account are not routed any more
         AppMsg::Host { fingerprint, local, share: _, confirm } => {
             let limits = app.user.limits();
@@ -428,6 +441,7 @@ async fn handle_msg(
                 fingerprint,
                 candidates: candidates(public, local),
                 confirm,
+                guests: 0,
                 tx: tx.clone(),
                 conn: conn.clone(),
             };

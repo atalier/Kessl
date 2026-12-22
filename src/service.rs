@@ -60,6 +60,8 @@ pub struct ServiceConfig {
     /// Lets people connect with the link: anyone who has it controls the computer, at the sign-in screen
     /// too. Missing (older versions, which always accepted it): off.
     pub share_link: bool,
+    /// Shows this computer to the others on its networks, code or not. Missing: off.
+    pub visible: bool,
     /// The install allowed services to send Ctrl+Alt+Del (a Windows policy): the uninstall
     /// puts it back.
     pub sas_policy_set: bool,
@@ -273,6 +275,7 @@ pub fn install(from: &Path, view_only: bool, no_server: bool, share_link: bool) 
         sas_policy_set: previous.sas_policy_set,
         account,
         update_channel: store.update_channel,
+        visible: previous.visible || store.visible_on_network,
     };
     if !config.sas_policy_set {
         config.sas_policy_set = allow_service_sas();
@@ -427,9 +430,18 @@ pub fn link(dir: &Path) -> Result<ShareLink> {
 
 /// Runs `kessl.exe <args>` as administrator (Windows asks the user) and waits for it.
 pub fn run_elevated(args: &str) -> Result<()> {
+    if run_as_admin(&std::env::current_exe()?, args)? != 0 {
+        bail!("it failed: see {}", crate::log_file("service").display());
+    }
+    Ok(())
+}
+
+/// Runs a program as administrator (Windows asks the user), without a window, and waits for its
+/// exit code.
+pub fn run_as_admin(exe: &Path, args: &str) -> Result<u32> {
     use windows::Win32::UI::Shell::{SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
     use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
-    let exe = HSTRING::from(std::env::current_exe()?.as_os_str());
+    let exe = HSTRING::from(exe.as_os_str());
     let args = HSTRING::from(args);
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
@@ -450,10 +462,7 @@ pub fn run_elevated(args: &str) -> Result<()> {
     unsafe { WaitForSingleObject(process.0, u32::MAX) };
     let mut code = 1u32;
     unsafe { windows::Win32::System::Threading::GetExitCodeProcess(process.0, &mut code) }?;
-    if code != 0 {
-        bail!("it failed: see {}", crate::log_file("service").display());
-    }
-    Ok(())
+    Ok(code)
 }
 
 /// A string for a `PWSTR`: UTF-16, ending with a 0.
@@ -993,6 +1002,7 @@ pub fn agent() -> Result<()> {
         })
     };
     let codes = Arc::new(kessl_net::lan::CodeBook::default());
+    codes.set_visible(config.visible);
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(4).thread_name("kessl-net").enable_all().build()?;
     runtime.spawn(serve_control(status, codes.clone()));
     let open_files: kessl_host::OpenFiles = Arc::new(|guest| Box::pin(async move { open_files(guest).await }));
@@ -1237,6 +1247,9 @@ pub struct AgentStatus {
     /// Sharing through the server: (ok, text).
     pub server: Option<(bool, String)>,
     pub guests: Vec<String>,
+    /// Shown to the others on its networks. Missing (older versions): not.
+    #[serde(default)]
+    pub visible: bool,
     /// The channel the service updates from. Missing (older versions): stable.
     #[serde(default)]
     pub update_channel: crate::update::Channel,
@@ -1249,6 +1262,8 @@ pub enum Request {
     Code,
     /// Ends the codes not used yet.
     Revoke,
+    /// Shows this computer to the others on its networks, or hides it.
+    Visible(bool),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1353,6 +1368,7 @@ async fn answer(
                 let mut status = status.lock().unwrap().clone();
                 // read now: `service channel` changes it while the host runs
                 status.update_channel = update_channel();
+                status.visible = codes.is_visible();
                 Reply::Status(status)
             }
             Request::Code => {
@@ -1362,6 +1378,19 @@ async fn answer(
             Request::Revoke => {
                 codes.revoke_all();
                 Reply::Done
+            }
+            Request::Visible(visible) => {
+                let dir = data_dir();
+                let mut config = ServiceConfig::load(&dir);
+                config.visible = visible;
+                match config.save(&dir) {
+                    Ok(()) => {
+                        tracing::info!("{} on the local network, asked by the user at the screen", if visible { "visible" } else { "hidden" });
+                        codes.set_visible(visible);
+                        Reply::Done
+                    }
+                    Err(e) => Reply::Refused(format!("{e:#}")),
+                }
             }
         }
     };

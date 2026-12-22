@@ -11,7 +11,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 /// Time for direct connection attempts before asking for the relay.
 const DIRECT_TIMEOUT: Duration = Duration::from_millis(2500);
@@ -353,6 +353,8 @@ pub struct HostRegistration {
     /// How the host asks before letting in other accounts. None: it cannot ask, and the server
     /// sends it only its own account's guests.
     pub confirm: Option<Confirm>,
+    /// How many guests are connected.
+    pub guests: watch::Receiver<u32>,
 }
 
 /// A guest of another account, once the person at the screen answered.
@@ -395,7 +397,7 @@ pub async fn host_loop(endpoint: Endpoint, raw: RawSender, reg: HostRegistration
 }
 
 async fn host_session(endpoint: &Endpoint, raw: &RawSender, reg: &HostRegistration) -> anyhow::Error {
-    let HostRegistration { server, app_token, fingerprint, tokens, relays, events, confirm } = reg;
+    let HostRegistration { server, app_token, fingerprint, tokens, relays, events, confirm, guests } = reg;
     let result: Result<()> = async {
         let addr = resolve(server).await?;
         let mut rdv = Rendezvous::connect(endpoint, addr, &server.fingerprint, app_token).await?;
@@ -415,8 +417,19 @@ async fn host_session(endpoint: &Endpoint, raw: &RawSender, reg: &HostRegistrati
         // guests of other accounts being asked about (dropping a task stops asking)
         let mut asking: std::collections::HashMap<u64, AbortOnDrop> = Default::default();
         let (answered_tx, mut answered) = mpsc::unbounded_channel::<Answered>();
+        let mut guests = guests.clone();
+        // a new connection starts at none for the server
+        let count = *guests.borrow_and_update();
+        if server.presence && count > 0 {
+            rdv.send(&AppMsg::Guests { count }).await?;
+        }
         loop {
             let msg = tokio::select! {
+                Ok(()) = guests.changed(), if server.presence => {
+                    let count = *guests.borrow_and_update();
+                    rdv.send(&AppMsg::Guests { count }).await?;
+                    continue;
+                }
                 msg = rdv.recv() => match msg {
                     Some(msg) => msg,
                     None => break,

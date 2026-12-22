@@ -115,6 +115,8 @@ pub struct Store {
     /// Host (for the account's computers) as soon as the launcher starts. Missing (older
     /// versions, where starting at sign-in meant hosting): as "start at sign-in" is.
     pub host_at_start: Option<bool>,
+    /// Show this computer to the others on its networks (Local network) while the launcher runs.
+    pub visible_on_network: bool,
     /// The releases the launcher and `kessl-cli update` offer.
     pub update_channel: crate::update::Channel,
 }
@@ -298,7 +300,7 @@ mod tests {
             computer_id: 3,
             user: kessl_proto::server::UserInfo { email: "a@b.c".into(), name: "A".into() },
         };
-        let info = ServerInfo { rendezvous_host: "h".into(), rendezvous_port: 9421, fingerprint: "00".repeat(32), relay: true, codes: false };
+        let info = ServerInfo { rendezvous_host: "h".into(), rendezvous_port: 9421, fingerprint: "00".repeat(32), relay: true, codes: false, presence: false };
         let mut store = Store { account: Account::new("https://h", &done, info), ..Default::default() };
         let id = store.machine_id();
         assert_eq!(id.len(), 32);

@@ -18,6 +18,7 @@
 mod account;
 mod confirm;
 mod console;
+mod driver;
 mod launcher;
 mod protocol;
 mod report;
@@ -78,6 +79,10 @@ enum Command {
         /// minutes.
         #[arg(long)]
         code: bool,
+        /// Show this computer's name to the others on this network (they still need a code, the
+        /// link or your account to connect).
+        #[arg(long)]
+        visible: bool,
     },
     /// Connect to a host.
     Connect {
@@ -160,6 +165,12 @@ enum Command {
         #[arg(long, value_enum)]
         channel: Option<update::Channel>,
     },
+    /// The gamepad driver, for the installer.
+    #[command(hide = true)]
+    Driver {
+        #[command(subcommand)]
+        action: DriverAction,
+    },
     /// Asks the person at the screen whether another account may connect (started by the host,
     /// which kills it when nobody answers in time).
     #[command(hide = true)]
@@ -221,6 +232,20 @@ enum ServiceAction {
     /// that host).
     #[command(hide = true)]
     Files,
+}
+
+/// The gamepad driver (ViGEmBus): run by the installer (packaging/windows/kessl.wxs).
+#[derive(Subcommand)]
+enum DriverAction {
+    /// Install it (the installer's last page).
+    Install,
+    /// Ask whether to remove it too (while Kessl is being removed).
+    OfferRemoval,
+    /// Remove it, once this kessl.exe is gone.
+    Remove {
+        #[arg(long)]
+        after: PathBuf,
+    },
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -299,13 +324,14 @@ fn main() -> Result<()> {
         Some(Command::Service { action: ServiceAction::Agent }) => "service-host",
         Some(Command::Service { action: ServiceAction::Files }) => "service-files",
         Some(Command::Ask) => "ask",
+        Some(Command::Driver { .. }) => "driver",
         Some(Command::Service { .. }) => "service-setup",
         Some(_) => "account",
     };
     if let Some(Command::Service { action: action @ (ServiceAction::Run | ServiceAction::Agent) }) = &cli.command {
         // no terminal, no user profile: logs next to the service's identity
         init_logging(Some(service::log_file(matches!(action, ServiceAction::Agent))));
-    } else if mode == "service-files" || mode == "ask" {
+    } else if matches!(mode, "service-files" | "ask" | "driver") {
         // no terminal: in the user's profile
         init_logging(Some(log_file(mode)));
     } else {
@@ -349,7 +375,7 @@ fn main() -> Result<()> {
             println!("Installing Kessl {}…", available.version);
             Ok(())
         }
-        Command::Host { bind, public_addr, new_token, share_link, config_dir, test_pattern, view_only, no_server, code } => {
+        Command::Host { bind, public_addr, new_token, share_link, config_dir, test_pattern, view_only, no_server, code, visible } => {
             if bind.port() == kessl_proto::DEFAULT_PORT && service::state() == service::State::Running {
                 anyhow::bail!(
                     "the Kessl service shares this computer already (kessl-cli service status, or kessl-cli service \
@@ -368,6 +394,8 @@ fn main() -> Result<()> {
                 .thread_name("kessl-net")
                 .enable_all()
                 .build()?;
+            let codes = std::sync::Arc::new(kessl_net::lan::CodeBook::default());
+            codes.set_visible(visible);
             let hosted = runtime.block_on(kessl_host::run(kessl_host::HostConfig {
                 bind,
                 config_dir: config_dir.unwrap_or_else(kessl_net::identity::default_config_dir),
@@ -379,7 +407,7 @@ fn main() -> Result<()> {
                 allow_input: !view_only,
                 files: kessl_host::FileAccess::Here,
                 server,
-                codes: Default::default(),
+                codes,
                 confirm: Some(confirm::here(view_only)),
             }, code));
             if let Err(e) = &hosted {
@@ -502,7 +530,11 @@ fn main() -> Result<()> {
             println!("{} · {}\n", acc.server, acc.email);
             for c in account::computers(&acc)? {
                 let this = if c.id == acc.computer_id { " (this computer)" } else { "" };
-                let state = if c.online { "shared" } else { "offline" };
+                let state = match (c.online, c.guests) {
+                    (true, 0) => "shared",
+                    (true, _) => "shared, in use",
+                    (false, _) => "offline",
+                };
                 let owner = match &c.owner {
                     Some(o) if c.co_owner => format!(" (shared by {} <{}>)", o.name, o.email),
                     Some(o) => format!(" (shared by {} <{}>: they accept each session)", o.name, o.email),
@@ -529,6 +561,11 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Command::Driver { action } => match action {
+            DriverAction::Install => driver::install_with_dialogs(),
+            DriverAction::OfferRemoval => driver::offer_removal(),
+            DriverAction::Remove { after } => driver::remove(&after),
+        },
         Command::Service { action } => match action {
             ServiceAction::Install { view_only, no_server, share_link, from } => {
                 let from = from.unwrap_or_else(kessl_net::identity::default_config_dir);

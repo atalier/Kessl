@@ -101,6 +101,8 @@ struct ServiceUi {
     /// A one-time code asked of the service's host, once it answered.
     code: Option<Result<String, String>>,
     code_pending: bool,
+    /// Why the service could not be shown on, or hidden from, the network.
+    visible_error: Option<String>,
 }
 
 impl Default for ServiceUi {
@@ -116,6 +118,7 @@ impl Default for ServiceUi {
             link: None,
             code: None,
             code_pending: false,
+            visible_error: None,
         }
     }
 }
@@ -227,7 +230,23 @@ struct Launcher {
     /// The code shown, and when it was made.
     code: Option<(String, Instant)>,
     code_error: Option<String>,
+    /// The computers this network shows.
+    around: Arc<Mutex<Around>>,
+    /// The one the user wants to connect to, and the code they type.
+    joining: Option<(kessl_net::lan::Found, String)>,
 }
+
+/// The computers on this network, written by the thread looking for them.
+#[derive(Default)]
+struct Around {
+    looking: bool,
+    looked: Option<Instant>,
+    list: Vec<kessl_net::lan::Found>,
+    error: Option<String>,
+}
+
+/// How often the launcher looks for computers on this network, while it shows them.
+const LOOK_AROUND: Duration = Duration::from_secs(8);
 
 /// Tray menu entries.
 const TRAY_OPEN: u32 = 1;
@@ -288,7 +307,10 @@ pub fn run(open: Option<String>, start: Start) -> Result<()> {
         codes: Arc::default(),
         code: None,
         code_error: None,
+        around: Arc::default(),
+        joining: None,
     };
+    app.codes.set_visible(app.store.visible_on_network);
     let options = kessl_ui::app::Options { tray: Some("Kessl".into()), hidden: background };
     kessl_ui::app::run_with("Kessl", (540.0, 720.0), options, |ui, frame| app.ui(ui, frame))?;
     if let Some((_, cancel)) = &app.account.login {
@@ -668,6 +690,8 @@ impl Launcher {
                 && self.host_thread.as_ref().is_some_and(|t| t.is_finished())
         };
         if failed {
+            // not again and again: the user turns it on again
+            self.codes.set_visible(false);
             self.sharing = Sharing::default();
             self.started = Sharing::default();
             self.stop_host = None;
@@ -697,10 +721,16 @@ impl Launcher {
         }
         self.host_failed();
         // a code used, expired or cancelled, and its guest gone: no more hosting for codes
-        if self.sharing.codes && self.codes.is_empty() && self.host.lock().unwrap().guests.is_empty() {
+        if self.service_installed() {
+            self.codes.set_visible(false); // the service does it
+        }
+        if self.codes.is_visible() {
+            // seen while it hosts: a host runs, and lets in only who has a code
+            self.sharing.codes = true;
+        } else if self.sharing.codes && self.codes.is_empty() && self.host.lock().unwrap().guests.is_empty() {
             self.sharing.codes = false;
         }
-        if self.sharing.codes {
+        if !self.codes.is_empty() {
             // codes expire without anything else happening
             ctx.request_repaint_after(Duration::from_secs(1));
         }
@@ -1083,6 +1113,7 @@ impl Launcher {
                 ui.label(RichText::new(text).size(12.0).color(if *ok { style::OK } else { style::DANGER }));
             }
             guests_ui(ui, &guests);
+            driver_ui(ui);
         }
         if let Some(e) = error {
             ui.label(RichText::new(e).color(style::DANGER));
@@ -1119,11 +1150,13 @@ impl Launcher {
                 self.connect(ctx, &link);
             }
         });
+        self.around_ui(ui, ctx);
         self.recent_ui(ui, ctx);
         section(ui, "THIS COMPUTER");
         if self.service_installed() {
             self.service_link_ui(ui, ctx);
             self.code_ui(ui, ctx);
+            self.visible_ui(ui, ctx);
             return;
         }
         let (running, ready, link, guests, error) = {
@@ -1167,7 +1200,150 @@ impl Launcher {
             ui.label(RichText::new(e).color(style::DANGER));
         }
         self.code_ui(ui, ctx);
+        self.visible_ui(ui, ctx);
         self.confirm_local_ui(ctx);
+    }
+
+    /// The computers this network shows, looked for while this is on screen.
+    fn around_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        section(ui, "ON THIS NETWORK");
+        let (looked, list, error) = {
+            let a = self.around.lock().unwrap();
+            (a.looked, a.list.clone(), a.error.clone())
+        };
+        match looked {
+            Some(t) if t.elapsed() < LOOK_AROUND => ctx.request_repaint_after(LOOK_AROUND - t.elapsed()),
+            _ => self.look_around(ctx),
+        }
+        let others: Vec<_> = list.into_iter().filter(|f| !f.here).collect();
+        if others.is_empty() {
+            match (looked, error) {
+                (None, _) => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Looking…");
+                    });
+                }
+                (_, Some(e)) => {
+                    ui.label(RichText::new(e).color(style::DANGER));
+                }
+                _ => hint(ui, "No computer found. On the other one, turn on \"Show this computer on the network\" (Local network)."),
+            }
+        }
+        let busy = self.busy();
+        let mut code = None;
+        for f in &others {
+            let joining = self.joining.as_ref().is_some_and(|(j, _)| j.fingerprint == f.fingerprint);
+            egui::Frame::NONE.fill(style::PANEL).corner_radius(8.0).inner_margin(egui::Margin::symmetric(12, 8)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(&f.name).strong().color(Color32::WHITE));
+                        let state = if f.code { format!("{} · has a code waiting", f.ip) } else { f.ip.to_string() };
+                        ui.label(RichText::new(state).size(12.0).color(style::MUTED));
+                    });
+                    if !joining {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.add_enabled(!busy, primary_button("Connect")).clicked() {
+                                self.joining = Some((f.clone(), String::new()));
+                            }
+                        });
+                    }
+                });
+                if joining && let Some((_, typed)) = &mut self.joining {
+                    ui.add_space(4.0);
+                    hint(ui, "Type its one-time code: on that computer, Local network, Get a code.");
+                    ui.horizontal(|ui| {
+                        let edit = ui.add(
+                            egui::TextEdit::singleline(typed)
+                                .hint_text("XXXX-XXXX-XX")
+                                .desired_width(170.0)
+                                .margin(egui::Margin::symmetric(8, 8)),
+                        );
+                        let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let valid = kessl_net::lan::normalize_code(typed).is_some();
+                        let click = ui.add_enabled(!busy && valid, primary_button("Connect")).clicked();
+                        if (enter || click) && valid && !busy {
+                            code = Some(typed.clone());
+                        }
+                    });
+                }
+            });
+            ui.add_space(4.0);
+        }
+        if let Some(code) = code {
+            self.joining = None;
+            self.connect(ctx, &code);
+        }
+    }
+
+    fn look_around(&self, ctx: &egui::Context) {
+        {
+            let mut a = self.around.lock().unwrap();
+            if std::mem::replace(&mut a.looking, true) {
+                return;
+            }
+        }
+        let (around, ctx) = (self.around.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let found = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(anyhow::Error::from)
+                .and_then(|rt| rt.block_on(kessl_net::lan::discover()));
+            let mut a = around.lock().unwrap();
+            a.looking = false;
+            a.looked = Some(Instant::now());
+            match found {
+                Ok(list) => (a.list, a.error) = (list, None),
+                Err(e) => a.error = Some(format!("{e:#}")),
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    /// "Show this computer on the network": this launcher's host, or the service's.
+    fn visible_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        const LABEL: &str = "Show this computer on the network";
+        ui.add_space(10.0);
+        if self.service_installed() {
+            let (status, error) = {
+                let s = self.service.lock().unwrap();
+                (s.status.as_ref().and_then(|s| s.as_ref().ok()).map(|s| s.visible), s.visible_error.clone())
+            };
+            let mut visible = status.unwrap_or_default();
+            if ui.add_enabled(status.is_some(), egui::Checkbox::new(&mut visible, LABEL)).changed() {
+                let (service, ctx) = (self.service.clone(), ctx.clone());
+                // shown at once; the next status says what the service did
+                if let Some(Ok(s)) = &mut service.lock().unwrap().status {
+                    s.visible = visible;
+                }
+                std::thread::spawn(move || {
+                    let error = match service::ask(&service::Request::Visible(visible)) {
+                        Ok(service::Reply::Done) => None,
+                        Ok(service::Reply::Refused(why)) => Some(why),
+                        Ok(_) => Some("unexpected answer from the Kessl service".into()),
+                        Err(e) => Some(format!("{e:#}")),
+                    };
+                    let mut s = service.lock().unwrap();
+                    s.visible_error = error;
+                    s.asked = None;
+                    ctx.request_repaint();
+                });
+            }
+            if let Some(e) = error {
+                ui.label(RichText::new(e).color(style::DANGER));
+            }
+        } else {
+            let mut visible = self.codes.is_visible();
+            if ui.checkbox(&mut visible, LABEL).changed() {
+                self.store.visible_on_network = visible;
+                self.codes.set_visible(visible);
+                self.save_settings();
+            }
+        }
+        hint(ui, "The others on this network see its name in Kessl. They still need a code to connect.");
+        driver_ui(ui);
     }
 
     /// One-time codes: read out to someone on this network, who types it in Kessl. Made by this
@@ -1367,7 +1543,11 @@ impl Launcher {
                 |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        let color = if c.online { style::OK } else { style::MUTED };
+                        let color = match (c.online, c.guests) {
+                            (true, 0) => style::OK,
+                            (true, _) => style::ACCENT,
+                            (false, _) => style::MUTED,
+                        };
                         let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
                         ui.painter().circle_filled(dot.center(), 4.0, color);
                         ui.vertical(|ui| {
@@ -1377,12 +1557,15 @@ impl Launcher {
                                     let owner = c.owner.as_ref().map_or("", |o| o.name.as_str());
                                     match (c.online, c.co_owner) {
                                         (true, false) => format!("{owner} · online · they accept each session"),
+                                        (true, true) if c.guests > 0 => format!("{owner} · online · {}", in_use(c.guests)),
                                         (true, true) => format!("{owner} · online"),
                                         (false, _) => format!("{owner} · offline"),
                                     }
                                 }
+                                (true, true) if c.guests > 0 => "This computer · online · in use".to_string(),
                                 (true, true) => "This computer · online".to_string(),
                                 (true, false) => "This computer".to_string(),
+                                (false, true) if c.guests > 0 => format!("Online · {}", in_use(c.guests)),
                                 (false, true) => "Online".to_string(),
                                 (false, false) => match c.last_seen {
                                     Some(t) => format!("Offline · seen {}", ago(t.max(0) as u64)),
@@ -1782,10 +1965,72 @@ fn hint(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).size(12.0).color(style::MUTED));
 }
 
+/// Who is connected to this computer.
 fn guests_ui(ui: &mut egui::Ui, guests: &[String]) {
-    let text = match guests.len() {
-        0 => "No one is connected".to_string(),
-        _ => format!("Connected: {}", guests.join(", ")),
-    };
-    ui.label(RichText::new(text).size(12.0).color(style::MUTED));
+    if guests.is_empty() {
+        hint(ui, "No one is connected.");
+    } else {
+        ui.label(RichText::new(format!("Connected now: {}", guests.join(", "))).strong().color(style::ACCENT));
+    }
+}
+
+/// The gamepad driver, looked for now and then while its state shows.
+#[derive(Default)]
+struct DriverUi {
+    looked: Option<Instant>,
+    missing: bool,
+    installing: bool,
+    /// What the last installation said.
+    told: Option<String>,
+}
+
+/// Says that guests' gamepads need a driver, when it is missing, and installs it.
+fn driver_ui(ui: &mut egui::Ui) {
+    static DRIVER: Mutex<DriverUi> =
+        Mutex::new(DriverUi { looked: None, missing: false, installing: false, told: None });
+    let mut d = DRIVER.lock().unwrap();
+    if d.looked.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
+        d.missing = !kessl_host::gamepads_available();
+        d.looked = Some(Instant::now());
+    }
+    if !d.missing {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        if d.installing {
+            ui.spinner();
+            hint(ui, "Installing the gamepad driver…");
+            return;
+        }
+        hint(ui, "Your guests' gamepads need the ViGEmBus driver on this computer.");
+        if crate::driver::setup().is_none() {
+            // the zip comes without it
+            if ui.small_button("Get it").clicked()
+                && let Err(e) = account::open_browser(crate::driver::DOWNLOAD)
+            {
+                tracing::warn!("{e:#}");
+            }
+        } else if ui.small_button("Install").clicked() {
+            (d.installing, d.told) = (true, None);
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || {
+                let told = match crate::driver::install() {
+                    Ok(false) => None,
+                    Ok(true) => Some("Restart Windows to finish installing the gamepad driver.".to_string()),
+                    Err(e) => Some(format!("The gamepad driver was not installed: {e:#}")),
+                };
+                let mut d = DRIVER.lock().unwrap();
+                (d.installing, d.told, d.looked) = (false, told, None);
+                ctx.request_repaint();
+            });
+        }
+    });
+    if let Some(told) = &d.told {
+        ui.label(RichText::new(told).size(12.0).color(style::DANGER));
+    }
+}
+
+/// Guests a computer has now.
+fn in_use(guests: u32) -> String {
+    if guests == 1 { "someone is connected".into() } else { format!("{guests} people are connected") }
 }

@@ -2497,6 +2497,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "bytes",
+ "kessl-client-core",
  "kessl-media",
  "kessl-net",
  "kessl-proto",

@@ -16,7 +16,7 @@ use kynput::windows::{ClipboardHandler, HostGamepadHandler, HostKeyboardMouseHan
 use kynput::{
     Cursor, CursorData, CursorFormat, GamepadControl, GamepadEvent, InputConsumer, InputHandler, InputHandlerBuilder,
     InputPacket, InputPipeline,
-    InputPipelineConfig, InputTarget, KeyboardKey, MouseButton, MouseButtonType, Payload,
+    InputPipelineConfig, InputTarget, InputType, KeyboardKey, MouseButton, MouseButtonType, Payload,
 };
 use parking_lot::Mutex;
 use kessl_media::display::Display;
@@ -79,6 +79,9 @@ pub struct InputHub {
     sink: Arc<dyn InputConsumer>,
     fanout: Arc<Fanout>,
     next_guest: AtomicU64,
+    /// Whether guests' gamepads work here now (the driver that makes virtual controllers is
+    /// there: it may come while this runs).
+    gamepads: fn() -> bool,
     /// Which guest has control (keyboard and mouse; gamepads are everyone's).
     pub floor: Floor,
 }
@@ -96,11 +99,28 @@ fn host_config(displays: &[Display]) -> Arc<kynput::HostConfig> {
 impl InputHub {
     pub fn new(displays: &[Display]) -> Result<Self> {
         let host_config = host_config(displays);
-        let builders: Vec<InputHandlerBuilder> = if std::env::var("KESSL_INPUT_DRY_RUN").is_ok() {
-            tracing::warn!("KESSL_INPUT_DRY_RUN: guest input is logged, not injected; clipboard off");
-            vec![Box::new(|_router| Ok(Arc::new(DryRun) as Arc<dyn InputHandler>))]
+        let gamepads: fn() -> bool;
+        let builders: Vec<InputHandlerBuilder> = if let Ok(mode) = std::env::var("KESSL_INPUT_DRY_RUN") {
+            // "pads": gamepads are real (they do not disturb the person at this computer);
+            // "no-pads": as without the driver
+            let pads = mode == "pads";
+            tracing::warn!("KESSL_INPUT_DRY_RUN: guest input is logged, not injected; clipboard off; real gamepads: {pads}");
+            let mut builders: Vec<InputHandlerBuilder> =
+                vec![Box::new(move |_router| Ok(Arc::new(DryRun { pads: !pads }) as Arc<dyn InputHandler>))];
+            gamepads = match mode.as_str() {
+                "pads" => pads_work,
+                "no-pads" => || false,
+                _ => || true,
+            };
+            if pads {
+                builders.push(gamepad_handler());
+            }
+            builders
         } else {
-            platform_handlers(host_config)
+            let mut builders = platform_handlers(host_config);
+            gamepads = pads_work;
+            builders.push(gamepad_handler());
+            builders
         };
         let pipeline = InputPipeline::new(InputPipelineConfig {
             target: InputTarget::Host,
@@ -113,7 +133,7 @@ impl InputHub {
         pipeline.start().map_err(|e| anyhow!("kynput start: {e:?}"))?;
         let sink = pipeline.get_input_sink();
         tracing::info!("input: kynput host pipeline ready");
-        Ok(Self { pipeline, sink, fanout, next_guest: AtomicU64::new(1), floor: Floor::new() })
+        Ok(Self { pipeline, sink, fanout, next_guest: AtomicU64::new(1), gamepads, floor: Floor::new() })
     }
 
     /// The displays changed (connected, disconnected, moved, new mode). kynput maps mouse
@@ -170,6 +190,14 @@ impl InputHub {
         self.next_guest.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// Tells a guest that its pad is not plugged here.
+    fn refuse_pad(&self, guest: u64, id: u32) {
+        let pkt = InputPacket::new(InputTarget::Client, Payload::GamepadControl(GamepadControl::Unplug { id }));
+        if let (Some(wire), Some((_, tx))) = (to_wire(&pkt), self.fanout.guests.lock().iter().find(|(g, _)| *g == guest)) {
+            let _ = tx.send(wire);
+        }
+    }
+
     fn attach(&self, id: u64, name: &str) -> mpsc::UnboundedReceiver<WirePacket> {
         let (tx, rx) = mpsc::unbounded_channel();
         if let Some(c) = self.fanout.last_cursor.lock().clone() {
@@ -186,8 +214,10 @@ impl InputHub {
     }
 }
 
-/// Test aid: logs what would be injected.
-struct DryRun;
+/// Test aid: logs what would be injected (`pads`: gamepads too).
+struct DryRun {
+    pads: bool,
+}
 
 impl InputConsumer for DryRun {
     fn consume(&self, pkt: InputPacket) -> kynput::Result<()> {
@@ -205,10 +235,11 @@ impl InputHandler for DryRun {
     }
     fn to_consumer(self: Arc<Self>) -> Option<kynput::InputConsumerHandle> {
         use kynput::InputType::*;
-        Some(kynput::InputConsumerHandle {
-            consumer: self,
-            handled_types: vec![Keyboard, MouseButton, MousePosition, MouseMove, MouseWheel, Unicode, GamepadControl, GamepadEvent],
-        })
+        let mut handled_types = vec![Keyboard, MouseButton, MousePosition, MouseMove, MouseWheel, Unicode];
+        if self.pads {
+            handled_types.extend([GamepadControl, GamepadEvent]);
+        }
+        Some(kynput::InputConsumerHandle { consumer: self, handled_types })
     }
 }
 
@@ -216,24 +247,143 @@ impl InputHandler for DryRun {
 #[cfg(windows)]
 fn platform_handlers(host_config: Arc<kynput::HostConfig>) -> Vec<InputHandlerBuilder> {
     start_sas_watcher();
-    let mut builders: Vec<InputHandlerBuilder> = vec![
+    let builders: Vec<InputHandlerBuilder> = vec![
         Box::new(move |_router| Ok(Arc::new(Reviving::new(host_config)?) as Arc<dyn InputHandler>)),
         Box::new(|router| {
             Ok(Arc::new(ClipboardHandler::new(InputTarget::Client, router, true, true)?)
                 as Arc<dyn InputHandler>)
         }),
     ];
-    match vigem_client::Client::connect() {
-        Ok(_) => builders.push(Box::new(|router| {
-            // Xbox 360 pads, DualShock 4 for Sony ones (by their USB ids)
-            Ok(Arc::new(HostGamepadHandler::new(router, false)?) as Arc<dyn InputHandler>)
-        })),
-        Err(e) => tracing::warn!(
-            "gamepads: the ViGEmBus driver is not available ({e:?}): guests' gamepads are ignored. \
-             Install it from https://github.com/nefarius/ViGEmBus/releases"
-        ),
-    }
     builders
+}
+
+/// Whether virtual controllers can be made now.
+#[cfg(windows)]
+fn pads_work() -> bool {
+    crate::gamepads_available()
+}
+
+#[cfg(target_os = "linux")]
+fn pads_work() -> bool {
+    true
+}
+
+/// Guests' gamepads, as virtual controllers.
+#[cfg(windows)]
+fn gamepad_handler() -> InputHandlerBuilder {
+    if !pads_work() {
+        tracing::warn!(
+            "gamepads: the ViGEmBus driver is not installed: guests' gamepads are ignored until it is \
+             (https://github.com/nefarius/ViGEmBus/releases)"
+        );
+    }
+    Box::new(|router| Ok(Arc::new(Pads::new(router)) as Arc<dyn InputHandler>))
+}
+
+/// kynput's virtual controllers, made at the first gamepad: the driver may be installed after the
+/// host started.
+///
+/// The driver refuses a new controller's updates until Windows reads it, a moment after the plug:
+/// what the guest already held was lost until they touched something else. The pad's last event is
+/// repeated for a while: each one makes kynput send the controller's whole state.
+#[cfg(windows)]
+struct Pads {
+    router: std::sync::Weak<dyn InputConsumer>,
+    state: Arc<Mutex<PadsState>>,
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct PadsState {
+    inner: Option<Arc<HostGamepadHandler>>,
+    /// The pads plugged: which plug it was, and the last event since.
+    last: std::collections::HashMap<u32, (u64, Option<InputPacket>)>,
+    plugs: u64,
+}
+
+#[cfg(windows)]
+impl Pads {
+    /// When a new controller's state is sent again, after its plug.
+    const REPEATS: [u64; 6] = [30, 100, 250, 500, 1000, 2000];
+
+    fn new(router: std::sync::Weak<dyn InputConsumer>) -> Self {
+        Self { router, state: Arc::default() }
+    }
+
+    fn repeat(&self, id: u32, plug: u64) {
+        let state = self.state.clone();
+        let start = std::time::Instant::now();
+        let spawned = std::thread::Builder::new().name("kessl-pad-start".into()).spawn(move || {
+            for at in Self::REPEATS {
+                std::thread::sleep(std::time::Duration::from_millis(at).saturating_sub(start.elapsed()));
+                let state = state.lock();
+                match (&state.inner, state.last.get(&id)) {
+                    (Some(pads), Some((p, last))) if *p == plug => {
+                        if let Some(pkt) = last {
+                            let _ = pads.consume(pkt.clone());
+                        }
+                    }
+                    _ => return, // unplugged since
+                }
+            }
+        });
+        if let Err(e) = spawned {
+            tracing::warn!("gamepads: {e}");
+        }
+    }
+}
+
+#[cfg(windows)]
+impl InputConsumer for Pads {
+    fn consume(&self, pkt: InputPacket) -> kynput::Result<()> {
+        let mut state = self.state.lock();
+        if state.inner.is_none() {
+            if !matches!(pkt.payload, Payload::GamepadControl(GamepadControl::Plug { .. })) || !pads_work() {
+                return Ok(());
+            }
+            // Xbox 360 pads, DualShock 4 for Sony ones (by their USB ids)
+            let pads = Arc::new(HostGamepadHandler::new(self.router.clone(), false)?);
+            pads.clone().start()?;
+            state.inner = Some(pads);
+        }
+        match &pkt.payload {
+            Payload::GamepadControl(GamepadControl::Plug { id, .. }) => {
+                state.plugs += 1;
+                let plug = state.plugs;
+                state.last.insert(*id, (plug, None));
+                self.repeat(*id, plug);
+            }
+            Payload::GamepadControl(GamepadControl::Unplug { id }) => {
+                state.last.remove(id);
+            }
+            Payload::GamepadEvent(GamepadEvent::Button { id, .. } | GamepadEvent::Axis { id, .. }) => {
+                if let Some((_, last)) = state.last.get_mut(id) {
+                    *last = Some(pkt.clone());
+                }
+            }
+            _ => {}
+        }
+        state.inner.as_ref().map_or(Ok(()), |pads| pads.consume(pkt))
+    }
+}
+
+#[cfg(windows)]
+impl InputHandler for Pads {
+    fn start(self: Arc<Self>) -> kynput::Result<()> {
+        Ok(())
+    }
+    fn stop(self: Arc<Self>) -> kynput::Result<()> {
+        let inner = {
+            let mut state = self.state.lock();
+            state.last.clear();
+            state.inner.take()
+        };
+        inner.map_or(Ok(()), |pads| pads.stop())
+    }
+    fn to_consumer(self: Arc<Self>) -> Option<kynput::InputConsumerHandle> {
+        use kynput::InputType::*;
+        Some(kynput::InputConsumerHandle { consumer: self, handled_types: vec![GamepadControl, GamepadEvent] })
+    }
 }
 
 /// kynput's keyboard and mouse injector, made again when its thread has died. That thread
@@ -310,18 +460,31 @@ impl InputHandler for Reviving {
     }
 }
 
+/// A handler that could not start is left out, with a warning, instead of stopping the others.
+#[cfg(target_os = "linux")]
+fn or_disabled(what: &'static str, handler: kynput::Result<Arc<dyn InputHandler>>) -> kynput::Result<Arc<dyn InputHandler>> {
+    Ok(handler.unwrap_or_else(|e| {
+        tracing::warn!("input: {what} unavailable: {e:?}");
+        Arc::new(Disabled) as Arc<dyn InputHandler>
+    }))
+}
+
+/// Guests' gamepads, as uinput devices.
+#[cfg(target_os = "linux")]
+fn gamepad_handler() -> InputHandlerBuilder {
+    Box::new(|router| {
+        or_disabled(
+            "gamepads (is /dev/uinput writable?)",
+            HostGamepadHandler::new(router).map(|h| Arc::new(h) as Arc<dyn InputHandler>),
+        )
+    })
+}
+
 /// The handlers that act on this computer. On X11, keyboard and mouse go through XTest;
 /// elsewhere they are virtual uinput devices (`/dev/uinput` must be writable: the packages
 /// install a udev rule), and so are gamepads. Pointer shapes and the clipboard go through X11.
-/// A handler that cannot start is left out, with a warning, instead of stopping the others.
 #[cfg(target_os = "linux")]
 fn platform_handlers(host_config: Arc<kynput::HostConfig>) -> Vec<InputHandlerBuilder> {
-    fn or_disabled(what: &'static str, handler: kynput::Result<Arc<dyn InputHandler>>) -> kynput::Result<Arc<dyn InputHandler>> {
-        Ok(handler.unwrap_or_else(|e| {
-            tracing::warn!("input: {what} unavailable: {e:?}");
-            Arc::new(Disabled) as Arc<dyn InputHandler>
-        }))
-    }
     let mut builders: Vec<InputHandlerBuilder> = Vec::new();
     match crate::input_x11::XTestInput::new(&host_config) {
         Some(xtest) => {
@@ -350,17 +513,11 @@ fn platform_handlers(host_config: Arc<kynput::HostConfig>) -> Vec<InputHandlerBu
             }));
         }
     }
-    builders.extend::<[InputHandlerBuilder; 3]>([
+    builders.extend::<[InputHandlerBuilder; 2]>([
         Box::new(move |router| {
             or_disabled(
                 "pointer shapes (X11)",
                 HostCursorHandler::new(router, host_config).map(|h| Arc::new(h) as Arc<dyn InputHandler>),
-            )
-        }),
-        Box::new(|router| {
-            or_disabled(
-                "gamepads (is /dev/uinput writable?)",
-                HostGamepadHandler::new(router).map(|h| Arc::new(h) as Arc<dyn InputHandler>),
             )
         }),
         Box::new(|router| {
@@ -493,6 +650,11 @@ impl GuestInput {
                     tracing::debug!("guest {}: gamepad {id} refused", self.id);
                     return;
                 }
+                if !(self.hub.gamepads)() {
+                    tracing::warn!("guest {}: gamepad {id} ignored: the ViGEmBus driver is not installed", self.id);
+                    self.hub.refuse_pad(self.id, *id);
+                    return;
+                }
                 self.pads.insert(*id);
                 tracing::info!("guest {}: gamepad {id} plugged", self.id);
             }
@@ -558,15 +720,69 @@ pub async fn serve_guest(hub: Arc<InputHub>, endpoint: InputEndpoint, id: u64, n
         }
         anyhow::Ok(())
     };
-    let from_guest = async {
+    // received by a future of its own: a read must not be cancelled half-way
+    let (tx, rx) = mpsc::channel(256);
+    let from_guest = async move {
         while let Some(p) = recv.recv().await? {
-            guest.inject(p);
+            if tx.send(p).await.is_err() {
+                break;
+            }
         }
         anyhow::Ok(())
     };
+    let from_guest = async { tokio::join!(from_guest, pace_positions(rx, |p| guest.inject(p))).0 };
     tokio::select! {
         r = to_guest => r,
         r = from_guest => r,
+    }
+}
+
+/// Pointer positions are injected this far apart, at least.
+const POSITION_INTERVAL: std::time::Duration = std::time::Duration::from_millis(8);
+
+/// Hands over a guest's packets in order, with at most one pointer position per
+/// [`POSITION_INTERVAL`]: the latest. Guests send one per move of their mouse, up to 1000 a
+/// second, and Windows queues each injected one for the app under the pointer: a window being
+/// dragged redraws for every one, and falls further and further behind the pointer. A click, a
+/// key or anything else first moves the pointer to the last position received.
+async fn pace_positions(mut packets: mpsc::Receiver<WirePacket>, mut inject: impl FnMut(WirePacket)) {
+    let mut last: Option<tokio::time::Instant> = None;
+    let mut waiting: Option<WirePacket> = None;
+    loop {
+        let due = last.map(|t| t + POSITION_INTERVAL).filter(|_| waiting.is_some());
+        let packet = tokio::select! {
+            biased;
+            () = async { tokio::time::sleep_until(due.expect("checked")).await }, if due.is_some() => None,
+            p = packets.recv() => match p {
+                Some(p) => Some(p),
+                None => break,
+            },
+        };
+        match packet {
+            None => {
+                inject(waiting.take().expect("a position waits"));
+                last = Some(tokio::time::Instant::now());
+            }
+            Some(p) if p.type_ == InputType::MousePosition as u8 => {
+                if last.is_some_and(|t| t.elapsed() < POSITION_INTERVAL) {
+                    waiting = Some(p);
+                } else {
+                    waiting = None;
+                    inject(p);
+                    last = Some(tokio::time::Instant::now());
+                }
+            }
+            Some(p) => {
+                if let Some(position) = waiting.take() {
+                    inject(position);
+                    last = Some(tokio::time::Instant::now());
+                }
+                inject(p);
+            }
+        }
+    }
+    if let Some(position) = waiting {
+        inject(position);
     }
 }
 
@@ -628,12 +844,97 @@ fn start_sas_watcher() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    use kynput::GamepadAxis;
+
+    /// 200 moves in 200 ms, with a click in the middle.
+    #[tokio::test(start_paused = true)]
+    async fn positions_are_paced_and_clicks_land_where_aimed() {
+        let position = |n: u8| WirePacket { type_: InputType::MousePosition as u8, payload: vec![n].into() };
+        let (tx, rx) = mpsc::channel(256);
+        tokio::spawn(async move {
+            for n in 0..200u8 {
+                tx.send(position(n)).await.unwrap();
+                if n == 101 {
+                    tx.send(WirePacket { type_: InputType::MouseButton as u8, payload: vec![n].into() }).await.unwrap();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        });
+        let mut out = Vec::new();
+        pace_positions(rx, |p| out.push((p.type_, p.payload[0]))).await;
+        assert!((20..=30).contains(&out.len()), "{} packets", out.len());
+        assert!(out.windows(2).all(|w| w[0].1 <= w[1].1), "in order");
+        let click = out.iter().position(|p| p.0 == InputType::MouseButton as u8).expect("the click");
+        assert_eq!(out[click - 1], (InputType::MousePosition as u8, 101), "where the pointer was");
+        assert_eq!(out.last(), Some(&(InputType::MousePosition as u8, 199)), "ends where the mouse stopped");
+    }
 
     #[test]
     fn pad_ids_per_guest() {
         assert_ne!(pad_id(1, 0), pad_id(2, 0));
         for (guest, id) in [(1, 0), (2, 15), (7, 3)] {
             assert_eq!(pad_owner(pad_id(guest, id)), (guest, id));
+        }
+    }
+
+    /// With the driver (ViGEmBus) on this computer: a virtual controller has the state of the
+    /// guest's pad, whatever changes at once, and from the start (a button held while it
+    /// connects): the driver refuses updates until Windows reads the new controller.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "plugs virtual controllers in this computer"]
+    fn pads_have_the_right_state() {
+        use std::time::Duration;
+        use windows::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
+        let read = |slot| {
+            let mut state = XINPUT_STATE::default();
+            (unsafe { XInputGetState(slot, &mut state) } == 0).then_some(state.Gamepad)
+        };
+        let before: Vec<bool> = (0..4).map(|slot| read(slot).is_some()).collect();
+        let router: Arc<dyn InputConsumer> = Arc::new(Nowhere);
+        let pads = Pads::new(Arc::downgrade(&router));
+        let send = |payload| pads.consume(InputPacket::new(InputTarget::Host, payload)).unwrap();
+        let axis = |type_, value| Payload::GamepadEvent(GamepadEvent::Axis { id: 16, type_, value });
+        let a = |pressed| Payload::GamepadEvent(GamepadEvent::Button { id: 16, type_: kynput::GamepadButton::A, pressed });
+        let plug = || Payload::GamepadControl(GamepadControl::Plug { id: 16, vendor_id: None, product_id: None });
+        let slot = || (0..4).find(|s| !before[*s as usize] && read(*s).is_some()).expect("a new controller");
+
+        let mut lost = 0;
+        for _ in 0..8 {
+            send(plug());
+            send(a(true));
+            std::thread::sleep(Duration::from_millis(1500));
+            lost += (read(slot()).unwrap().wButtons.0 & 0x1000 == 0) as u32;
+            send(Payload::GamepadControl(GamepadControl::Unplug { id: 16 }));
+            std::thread::sleep(Duration::from_millis(500));
+        }
+
+        send(plug());
+        std::thread::sleep(Duration::from_millis(1500));
+        let slot = slot();
+        let mut wrong = 0;
+        for i in 0..100i16 {
+            let pressed = i % 2 == 0;
+            let value = if pressed { 1000 + i } else { 0 };
+            send(axis(GamepadAxis::LeftX, value));
+            send(axis(GamepadAxis::RightX, value));
+            send(a(pressed));
+            std::thread::sleep(Duration::from_millis(60));
+            let g = read(slot).unwrap();
+            wrong += (g.sThumbLX != value || g.sThumbRX != value || (g.wButtons.0 & 0x1000 != 0) != pressed) as u32;
+        }
+        send(Payload::GamepadControl(GamepadControl::Unplug { id: 16 }));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!((lost, wrong), (0, 0), "held while connecting (of 8), changed at once (of 100)");
+    }
+
+    #[cfg(windows)]
+    struct Nowhere;
+    #[cfg(windows)]
+    impl InputConsumer for Nowhere {
+        fn consume(&self, _: InputPacket) -> kynput::Result<()> {
+            Ok(())
         }
     }
 }

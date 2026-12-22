@@ -16,7 +16,7 @@ use kessl_net::control::ControlSender;
 use kessl_proto::msg::{ClientMsg, DisplayInfo};
 use std::cell::RefCell;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -35,6 +35,8 @@ pub enum Action {
     ToggleMenu,
     ToggleFullscreen,
     ToggleImmersive,
+    /// The host's sound, on this computer.
+    ToggleMute,
     CtrlAltDel,
     ReleaseInput,
     Disconnect,
@@ -71,6 +73,8 @@ pub struct SessionUi {
     /// File transfer, once the host opened it (to guests in control).
     pub files: Mutex<Option<tokio::sync::mpsc::UnboundedSender<kessl_net::files::FileCmd>>>,
     pub rtt_us: Arc<AtomicU64>,
+    /// The host's sound is muted (None: this session has no sound).
+    pub muted: Option<Arc<AtomicBool>>,
     /// Displays that have a window, in window order.
     pub shown: Mutex<Vec<u32>>,
     actions: Sender<(usize, Action)>,
@@ -85,6 +89,7 @@ impl SessionUi {
         bitrate_kbps: u32,
         rtt_us: Arc<AtomicU64>,
         relayed: bool,
+        muted: Option<Arc<AtomicBool>>,
     ) -> (Arc<Self>, Receiver<(usize, Action)>) {
         let (actions, rx) = crossbeam_channel::unbounded();
         let ui = Arc::new(Self {
@@ -97,6 +102,7 @@ impl SessionUi {
             files: Mutex::new(None),
             control: Mutex::new(ControlState::default()),
             rtt_us,
+            muted,
             shown: Mutex::new(Vec::new()),
             actions,
             hwnd: AtomicIsize::new(0),
@@ -152,6 +158,8 @@ pub struct Controller {
     pub result: Option<Result<()>>,
     /// Show every host display: displays connected later get a window too.
     pub follow_all: bool,
+    /// The user was told that the host cannot use gamepads.
+    told_gamepads: bool,
     /// Files to send once the host opens file transfer.
     pub send_on_open: Vec<std::path::PathBuf>,
     hwnd: HWND,
@@ -215,7 +223,7 @@ impl Controller {
         sink.set_waker(move || unsafe {
             let _ = PostMessageW(Some(HWND(window as *mut _)), WM_APP_SESSION, WPARAM(0), LPARAM(0));
         });
-        Ok(Self { ui, viewers: Vec::new(), next_id: 0, control, events, actions, result: None, follow_all: false, send_on_open: Vec::new(), hwnd })
+        Ok(Self { ui, viewers: Vec::new(), next_id: 0, control, events, actions, result: None, follow_all: false, told_gamepads: false, send_on_open: Vec::new(), hwnd })
     }
 
     /// Opens a window for a host display.
@@ -224,7 +232,13 @@ impl Controller {
         self.next_id += 1;
         let size = self.ui.display(display_id).map_or((1280, 720), |d| (d.width, d.height));
         let (shared, cmds) = ViewerShared::new(id, self.ui.clone(), display_id, size);
-        viewer::create(&self.title(display_id), &shared, 32 * self.viewers.len() as i32)?;
+        // each window on a monitor of its own while there are some: fullscreen fills its monitor
+        let monitors = viewer::monitors();
+        let taken: Vec<isize> = self.viewers.iter().map(|v| v.shared.monitor()).collect();
+        let main = self.ui.display(display_id).is_none_or(|d| d.primary);
+        let monitor = viewer::pick_monitor(&monitors, &taken, main);
+        let cascade = taken.iter().filter(|m| monitor.is_some_and(|p| p.handle == **m)).count();
+        viewer::create(&self.title(display_id), &shared, monitor.map(|m| m.work), 32 * cascade as i32)?;
         let render = render::spawn(shared.clone(), cmds, self.control.clone());
         self.viewers.push(Viewer { shared, render: Some(render), wanted: display_id, stream: None });
         self.update_shown();
@@ -239,9 +253,20 @@ impl Controller {
         }
     }
 
-    pub fn toggle_fullscreen_all(&self) {
+    /// Every window fullscreen, one per monitor: with more windows than monitors, the others
+    /// stay windows (they would only hide the first).
+    pub fn fullscreen_all(&self) {
+        let mut taken = Vec::new();
         for v in &self.viewers {
-            v.shared.toggle_fullscreen();
+            let monitor = v.shared.monitor();
+            if !taken.contains(&monitor) {
+                taken.push(monitor);
+                v.shared.toggle_fullscreen();
+            }
+        }
+        // the main display's window in front
+        if let Some(v) = self.viewers.first() {
+            v.shared.focus();
         }
     }
 
@@ -361,6 +386,13 @@ impl Controller {
                     let _ = v.shared.render.send(RenderCmd::Refresh);
                 }
             }
+            UiEvent::GamepadRefused { .. } => {
+                if !std::mem::replace(&mut self.told_gamepads, true)
+                    && let Some(v) = self.viewers.iter().find(|v| v.shared.is_focused()).or(self.viewers.first())
+                {
+                    self.toast(v.shared.id, "Gamepad ignored: the host needs the ViGEmBus driver");
+                }
+            }
             UiEvent::Ended(res) => {
                 self.result = Some(res);
             }
@@ -455,14 +487,16 @@ impl Controller {
                 if let Some(input) = &self.ui.input {
                     let on = input.toggle_immersive();
                     tracing::info!("immersive mode {}", if on { "on" } else { "off" });
-                    self.toast(
-                        id,
-                        if on {
-                            "Immersive mode on: Win, Alt+Tab, Ctrl+Esc… go to the host"
-                        } else {
-                            "Immersive mode off: system shortcuts stay on this computer"
-                        },
-                    );
+                    self.toast(id, if on { "Immersive mode on" } else { "Immersive mode off" });
+                }
+            }
+            Action::ToggleMute => {
+                if let Some(muted) = &self.ui.muted {
+                    let on = !muted.fetch_xor(true, Ordering::Relaxed);
+                    self.toast(id, if on { "Sound off" } else { "Sound on" });
+                    for v in &self.viewers {
+                        let _ = v.shared.render.send(RenderCmd::Refresh);
+                    }
                 }
             }
             Action::CtrlAltDel => {

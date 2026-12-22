@@ -109,6 +109,14 @@ pub struct Computer {
     /// organisation the computer is shared with. Missing (false) from older servers.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub co_owner: bool,
+    /// Guests connected to it now. Only for the caller's own computers and those it co-owns:
+    /// others are not told. Zero from older servers and hosts.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub guests: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 // `POST /api/v1/logout`: forgets the calling app's token (empty answer).
@@ -212,4 +220,8 @@ pub struct ServerInfo {
     /// read false.
     #[serde(default)]
     pub codes: bool,
+    /// Hosts may say how many guests they have (`AppMsg::Guests`). False from older servers,
+    /// which would drop the connection.
+    #[serde(default)]
+    pub presence: bool,
 }

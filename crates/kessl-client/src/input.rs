@@ -11,6 +11,7 @@
 //! Gamepads: see [`crate::gamepad`].
 
 use crate::viewer::{WM_APP_CURSOR, WM_APP_HOTKEY};
+use kessl_client_core::session::{EventSink, UiEvent};
 use parking_lot::Mutex;
 use kessl_net::kymux_types::InputPacket as WirePacket;
 use kynput::windows::ClipboardHandler;
@@ -342,6 +343,8 @@ pub struct ClientInput {
     tracker: Arc<Tracker>,
     net: Arc<NetSink>,
     cursor: Arc<CursorHandler>,
+    /// To the controller.
+    events: EventSink,
     gamepads: Mutex<Option<crate::gamepad::Gamepads>>,
     hook: Mutex<Option<HHOOK>>,
     modifiers: Mutex<Modifiers>,
@@ -405,7 +408,7 @@ fn forget_clipboard_class() {
 }
 
 impl ClientInput {
-    pub fn new(clipboard: bool) -> anyhow::Result<Arc<Self>> {
+    pub fn new(clipboard: bool, events: EventSink) -> anyhow::Result<Arc<Self>> {
         let cursor = Arc::new(CursorHandler {
             hwnd: AtomicIsize::new(0),
             state: Mutex::new(CursorState { hidden: false, current: None, cache: HashMap::new() }),
@@ -431,8 +434,10 @@ impl ClientInput {
         let router = pipeline.get_input_sink();
         let tracker = Arc::new(Tracker { router: router.clone(), keys: Default::default(), buttons: Default::default() });
         let self_test = std::env::var("KESSL_INPUT_SELFTEST").is_ok();
+        // "pads": the pads plugged here are read all the same
+        let real_pads = std::env::var("KESSL_INPUT_SELFTEST").is_ok_and(|v| v == "pads");
         // straight to the network: pads are not keyboard/mouse capture (see gamepad.rs)
-        let gamepads = if self_test || std::env::var("KESSL_GAMEPAD_SELFTEST").is_ok() {
+        let gamepads = if (self_test && !real_pads) || std::env::var("KESSL_GAMEPAD_SELFTEST").is_ok() {
             None
         } else {
             let to_host = net.clone();
@@ -451,6 +456,7 @@ impl ClientInput {
             tracker,
             net,
             cursor,
+            events,
             gamepads: Mutex::new(gamepads),
             hook: Mutex::new(None),
             modifiers: Mutex::new(Modifiers::default()),
@@ -633,6 +639,10 @@ impl kessl_client_core::session::InputBridge for ClientInput {
         match InputPacket::deserialize(wire.type_, InputTarget::Client, &wire.payload) {
             Ok(InputPacket { payload: Payload::GamepadEvent(kynput::GamepadEvent::Rumble { id, large_motor, small_motor, .. }), .. }) => {
                 crate::gamepad::Gamepads::rumble(id, large_motor, small_motor);
+            }
+            Ok(InputPacket { payload: Payload::GamepadControl(kynput::GamepadControl::Unplug { id }), .. }) => {
+                tracing::warn!("the host cannot use gamepad {id} (it needs the ViGEmBus driver)");
+                self.events.send(UiEvent::GamepadRefused { id });
             }
             Ok(pkt) => {
                 let _ = self.router.consume(pkt);

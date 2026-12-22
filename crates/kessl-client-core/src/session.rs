@@ -57,6 +57,8 @@ pub enum UiEvent {
     /// Adaptive bitrate: the video runs at `kbps` now (`max_kbps`: the chosen bitrate);
     /// `reason`: why it went down.
     Bitrate { kbps: u32, max_kbps: u32, reason: Option<String> },
+    /// The host cannot plug this computer's gamepad `id` (it lacks the driver).
+    GamepadRefused { id: u32 },
     /// The session is over (`Err`: why).
     Ended(Result<()>),
 }

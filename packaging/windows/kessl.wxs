@@ -14,6 +14,11 @@
     installed it, is stopped while files change and started again after ("service start").
     Running launchers are closed and started again by the Restart Manager (they register
     for it).
+  - The gamepad driver (ViGEmBus): its official setup comes along (drivers\). It is an MSI too, and
+    Windows runs one at a time, so it runs after this one: from the last page, if the user leaves
+    its box ticked (shown only when the driver is missing), or from the launcher. Uninstalling
+    Kessl asks whether the driver goes too (No by default: other programs may use it); an update,
+    or a silent uninstall, leaves it.
   - Uninstalling removes the Kessl service too ("service uninstall"), but not during an update.
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
@@ -67,6 +72,11 @@
         <Component Id="Notices" Bitness="always64">
           <File Id="NoticesHtml" Source="$(Notices)" Name="THIRD-PARTY-NOTICES.html" KeyPath="yes" />
         </Component>
+        <Directory Id="DRIVERS" Name="drivers">
+          <Component Id="GamepadDriver" Bitness="always64">
+            <File Id="ViGEmBusSetup" Source="$(ViGEmBus)" Name="ViGEmBus-setup.exe" KeyPath="yes" />
+          </Component>
+        </Directory>
       </Directory>
     </StandardDirectory>
 
@@ -83,6 +93,7 @@
       <ComponentRef Id="Cli" />
       <ComponentRef Id="License" />
       <ComponentRef Id="Notices" />
+      <ComponentRef Id="GamepadDriver" />
       <ComponentRef Id="StartMenu" />
     </Feature>
 
@@ -91,20 +102,85 @@
                   Execute="deferred" Impersonate="no" Return="ignore" />
     <CustomAction Id="RemoveKesslService" FileRef="KesslExe" ExeCommand="service uninstall"
                   Execute="deferred" Impersonate="no" Return="ignore" />
+    <!-- as the user, at their screen; Kessl's removal waits for the answer -->
+    <CustomAction Id="OfferDriverRemoval" FileRef="KesslExe" ExeCommand="driver offer-removal"
+                  Execute="immediate" Impersonate="yes" Return="ignore" />
     <InstallExecuteSequence>
+      <!-- not in a silent uninstall (UILevel 2), nor in an update -->
+      <Custom Action="OfferDriverRemoval" Before="InstallInitialize"
+              Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND UILevel &gt; 2" />
       <Custom Action="StartKesslService" After="StartServices" Condition="NOT REMOVE~=&quot;ALL&quot;" />
       <Custom Action="RemoveKesslService" Before="RemoveFiles" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
     </InstallExecuteSequence>
 
-    <!-- a licence page, then "Start Kessl" on the last page -->
-    <ui:WixUI Id="WixUI_Minimal" />
-    <WixVariable Id="WixUILicenseRtf" Value="$(sys.SOURCEFILEDIR)license.rtf" />
-    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Start Kessl" />
-    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <!-- the gamepad driver is there already -->
+    <Property Id="VIGEMBUS">
+      <RegistrySearch Id="FindViGEmBus" Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\ViGEmBus" Name="ImagePath" Type="raw" />
+    </Property>
+    <Property Id="STARTKESSL" Value="1" />
+    <Property Id="INSTALLDRIVER" Value="1" />
     <CustomAction Id="LaunchKessl" FileRef="KesslExe" ExeCommand="" Impersonate="yes" Return="asyncNoWait" />
-    <UI>
-      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="LaunchKessl"
-               Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT Installed" />
+    <CustomAction Id="InstallDriver" FileRef="KesslExe" ExeCommand="driver install" Impersonate="yes" Return="asyncNoWait" />
+
+    <!-- a licence page, then the last page: "Install the gamepad driver" and "Start Kessl".
+         This is WixUI_Minimal with a last page of our own (WiX's has a single box) -->
+    <WixVariable Id="WixUILicenseRtf" Value="$(sys.SOURCEFILEDIR)license.rtf" />
+    <UIRef Id="WixUI_Common" />
+    <UI Id="KesslUI">
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Tahoma" Size="8" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Tahoma" Size="12" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Tahoma" Size="9" Bold="yes" />
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="UserExit" />
+      <DialogRef Id="WelcomeDlg" />
+      <DialogRef Id="WelcomeEulaDlg" />
+
+      <Dialog Id="KesslExitDlg" Width="370" Height="270" Title="!(loc.ExitDialog_Title)">
+        <Control Id="Finish" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Cancel="yes" Text="!(loc.WixUIFinish)" />
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Disabled="yes" Text="!(loc.WixUICancel)" />
+        <Control Id="Bitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="234" TabSkip="no" Text="!(loc.ExitDialogBitmap)" />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Disabled="yes" Text="!(loc.WixUIBack)" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="373" Height="0" />
+        <Control Id="Title" Type="Text" X="135" Y="20" Width="220" Height="60" Transparent="yes" NoPrefix="yes" Text="!(loc.ExitDialogTitle)" />
+        <Control Id="Description" Type="Text" X="135" Y="70" Width="220" Height="30" Transparent="yes" NoPrefix="yes" Text="!(loc.ExitDialogDescription)" />
+        <Control Id="DriverBox" Type="CheckBox" X="135" Y="112" Width="220" Height="17" Hidden="yes" Property="INSTALLDRIVER" CheckBoxValue="1"
+                 Text="Install the gamepad driver (ViGEmBus 1.22.0)" ShowCondition="NOT Installed AND NOT VIGEMBUS" />
+        <Control Id="DriverText" Type="Text" X="148" Y="130" Width="207" Height="50" Transparent="yes" NoPrefix="yes" Hidden="yes"
+                 Text="Lets the people who connect to this computer use their gamepads. By Nefarius Software Solutions. Windows asks for your permission."
+                 ShowCondition="NOT Installed AND NOT VIGEMBUS" />
+        <Control Id="StartBox" Type="CheckBox" X="135" Y="194" Width="220" Height="17" Hidden="yes" Property="STARTKESSL" CheckBoxValue="1"
+                 Text="Start Kessl" ShowCondition="NOT Installed" />
+      </Dialog>
+      <InstallUISequence>
+        <Show Dialog="KesslExitDlg" OnExit="success" />
+        <Show Dialog="override WelcomeDlg" Before="WelcomeEulaDlg" Condition="Installed AND PATCH" />
+      </InstallUISequence>
+      <AdminUISequence>
+        <Show Dialog="KesslExitDlg" OnExit="success" />
+      </AdminUISequence>
+
+      <Publish Dialog="KesslExitDlg" Control="Finish" Event="DoAction" Value="InstallDriver" Order="1"
+               Condition="INSTALLDRIVER = 1 AND NOT VIGEMBUS AND NOT Installed" />
+      <Publish Dialog="KesslExitDlg" Control="Finish" Event="DoAction" Value="LaunchKessl" Order="2"
+               Condition="STARTKESSL = 1 AND NOT Installed" />
+      <Publish Dialog="KesslExitDlg" Control="Finish" Event="EndDialog" Value="Return" Order="999" />
+
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" />
+      <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" />
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Condition="Installed AND PATCH" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="2" Condition="Installed AND PATCH" />
+      <Property Id="ARPNOMODIFY" Value="1" />
     </UI>
   </Package>
 </Wix>

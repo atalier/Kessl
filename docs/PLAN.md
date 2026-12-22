@@ -112,7 +112,8 @@ only when the host's user turns them on.
 bits), valid 10 minutes, used once, at most 8 waiting. The guest finds its host without a
 server:
 
-- While a code is waiting, and only then, the host answers on UDP 9419 (bound to its own IPv4
+- While a code is waiting, or while its user shows it on the network (off by default; `tags` is
+  then empty), the host answers on UDP 9419 (bound to its own IPv4
   bind address): to `KESSL-FIND 1` probes from its own IPv4 subnets, `KESSL-HERE 1` and JSON
   `{name, port, fingerprint, tags}`. The guest broadcasts the probe on each interface (and to
   127.0.0.1) three times, 500 ms apart, and waits 2 s.

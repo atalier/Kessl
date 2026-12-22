@@ -84,7 +84,7 @@ local network.
 | Menu | right click | right click |
 | Channel/page up, down | scroll | scroll |
 | 0-9 | digit keys | digit keys |
-| Back | the session menu: keyboard, mode, right click, Esc, Windows key, Alt+Tab, Ctrl+Alt+Del, statistics, disconnect | same |
+| Back | the session menu: keyboard, mode, right click, Esc, Windows key, Alt+Tab, Ctrl+Alt+Del, mute, statistics, disconnect | same |
 
 Gamepads are **controllers** on the computer by default: each becomes a virtual Xbox 360 pad
 there (DualShock 4 for Sony's), buttons, sticks and triggers as they are, the game's vibration

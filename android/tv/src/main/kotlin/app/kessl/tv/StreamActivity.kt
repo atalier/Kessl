@@ -75,6 +75,9 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, TvInput.List
         var mode by mutableStateOf(TvInput.Mode.POINTER)
         var showStats by mutableStateOf(false)
         var gamepadsAsControllers by mutableStateOf(true)
+        var sound by mutableStateOf(true)
+        /** Shown for a few seconds. */
+        var notice by mutableStateOf<String?>(null)
     }
 
     private val ui = Ui()
@@ -111,6 +114,7 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, TvInput.List
         settings = Settings(this)
         ui.showStats = settings.showStats
         ui.gamepadsAsControllers = settings.gamepadsAsControllers
+        ui.sound = settings.sound
         gamepads = Gamepads(this, session = { session }, onMenu = { if (!ui.menuOpen && !ui.finished) openMenu() })
         val t = intent.getStringExtra(EXTRA_TARGET) ?: intent.getStringExtra(EXTRA_LINK) ?: intent.dataString
         if (t == null) {
@@ -161,7 +165,7 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, TvInput.List
             codecs = Codecs.offer(settings.codec),
             bitrateKbps = settings.bitrateKbps,
             maxFps = settings.maxFps,
-            audio = settings.sound,
+            muted = !ui.sound,
         )
         session = try {
             Session.start(config, holder.surface)
@@ -257,6 +261,7 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, TvInput.List
                 if (ui.gamepadsAsControllers) gamepads.start()
             }
             is SessionEvent.Rumble -> gamepads.rumble(event.id, event.large, event.small)
+            is SessionEvent.GamepadRefused -> ui.notice = "Gamepad ignored: the host needs the ViGEmBus driver"
             is SessionEvent.CursorPos -> if (event.displayId == displayId) input.follow(event.x, event.y)
             is SessionEvent.Cursor -> onCursor(event)
             is SessionEvent.Ended -> end(event.error?.let { "Disconnected: $it" } ?: "The host ended the session")
@@ -324,7 +329,10 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, TvInput.List
                 if (event.action == KeyEvent.ACTION_UP) closeMenu()
                 return true
             }
-            return super.dispatchKeyEvent(event)
+            // whatever the menu does not use stops here: Android would look for something else to
+            // focus, outside the menu
+            super.dispatchKeyEvent(event)
+            return code != KeyEvent.KEYCODE_VOLUME_UP && code != KeyEvent.KEYCODE_VOLUME_DOWN && code != KeyEvent.KEYCODE_VOLUME_MUTE
         }
         if (menuKey) {
             if (event.action == KeyEvent.ACTION_UP) openMenu()
@@ -354,11 +362,21 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, TvInput.List
     private fun openMenu() {
         input.releaseAll()
         gamepads.releaseAll()
+        // the focus stays in the menu: pressing up on its first entry must not land behind it
+        setBackgroundFocusable(false)
         ui.menuOpen = true
+    }
+
+    private fun setBackgroundFocusable(focusable: Boolean) {
+        for (view in listOf(surfaceView, keyboard)) {
+            view.isFocusable = focusable
+            view.isFocusableInTouchMode = focusable
+        }
     }
 
     private fun closeMenu() {
         ui.menuOpen = false
+        setBackgroundFocusable(true)
         surfaceView.requestFocus()
     }
 
@@ -403,6 +421,11 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, TvInput.List
                 closeMenu()
                 listOf(Keys.LCTRL, Keys.LALT, Keys.DELETE).forEach { s?.key(it, true) }
                 listOf(Keys.DELETE, Keys.LALT, Keys.LCTRL).forEach { s?.key(it, false) }
+            }
+            MenuAction.ToggleSound -> {
+                ui.sound = !ui.sound
+                settings.sound = ui.sound
+                s?.setMuted(!ui.sound)
             }
             MenuAction.ToggleStats -> {
                 ui.showStats = !ui.showStats
